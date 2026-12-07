@@ -1,0 +1,163 @@
+/** 全局状态与轮询。 */
+
+import { reactive } from 'vue'
+import { apiCall } from './api'
+
+export interface GameItem {
+  id: string
+  name: string
+  source: string
+  install_dir: string
+  exes: string[]
+  enabled: boolean
+  /** 从 exe 提取的图标地址，后台异步生成，可能为空 */
+  icon?: string
+}
+
+export interface EventItem {
+  time: number
+  type: string
+  message: string
+}
+
+export interface LeigodStatus {
+  configured: boolean
+  token_valid: boolean | null
+  paused: boolean | null
+  username: string
+  expire_text: string
+  remain_text: string
+  remain_seconds: number
+  last_error: string
+}
+
+/** 雷神客户端本地状态（从客户端日志读出来的「当前在加速什么」） */
+export interface AccelStatus {
+  client_running: boolean
+  log_found: boolean
+  accelerating: boolean
+  game_name: string
+  game_id: string
+  line_name: string
+  exes: string[]
+  auto_added: string
+}
+
+export interface MonitorStatus {
+  state: 'idle' | 'playing' | 'grace'
+  running_games: string[]
+  grace_remaining: number
+  interval: number
+  grace_seconds: number
+  leigod: LeigodStatus
+  accel?: AccelStatus
+}
+
+export interface AppStatus {
+  app: { name: string; version: string }
+  monitor: MonitorStatus
+  games_count: number
+  enabled_count: number
+  token_configured: boolean
+  /** 关机/睡眠前的抢暂停钩子是否挂上 */
+  shutdown_guard?: boolean
+  events: EventItem[]
+}
+
+export interface AppSettings {
+  games: GameItem[]
+  interval: number
+  grace_seconds: number
+  auto_recover: boolean
+  auto_refresh_client: boolean
+  pause_via_client: boolean
+  autostart: boolean
+  /** 自启方式：task=计划任务（最高权限），run=注册表（普通权限），空=未开启 */
+  autostart_mode?: 'task' | 'run' | ''
+  /** 雷神启动时自动运行本工具（后台看门狗） */
+  watch_leigod?: boolean
+  /** 看门狗自启方式，含义同 autostart_mode */
+  watch_leigod_mode?: 'task' | 'run' | ''
+  /** 看门狗进程当前是否在跑 */
+  watcher_running?: boolean
+  /** 当前进程是否具备管理员权限 */
+  elevated?: boolean
+  token_configured: boolean
+  token_masked: string
+}
+
+export interface ScanCandidate {
+  name: string
+  source: string
+  install_dir: string
+  exes: string[]
+  /** 从 exe 提取的图标地址，后台异步生成，可能为空 */
+  icon?: string
+}
+
+export interface ScanStatus {
+  running: boolean
+  phase: string
+  found: number
+  results: ScanCandidate[]
+}
+
+export const store = reactive({
+  connected: false,
+  status: null as AppStatus | null,
+  settings: null as AppSettings | null,
+  scan: {
+    running: false,
+    phase: '尚未扫描',
+    found: 0,
+    results: [] as ScanCandidate[],
+  } as ScanStatus,
+})
+
+export async function refreshStatus() {
+  try {
+    const raw = (await apiCall<AppStatus>('get_status')) as AppStatus & Record<string, unknown>
+    // 兼容旧版扁平结构：monitor 字段缺失时，把根对象当作 monitor
+    const normalized: AppStatus = {
+      ...raw,
+      monitor: (raw?.monitor ?? raw) as MonitorStatus,
+      events: (raw?.events ?? []) as EventItem[],
+    }
+    store.status = normalized
+    store.connected = true
+  } catch {
+    store.connected = false
+  }
+}
+
+export async function refreshConfig() {
+  try {
+    store.settings = (await apiCall<AppSettings>('get_config')) as AppSettings
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function refreshScan() {
+  try {
+    const s = (await apiCall<ScanStatus>('get_scan_status')) as ScanStatus
+    store.scan = s
+  } catch {
+    /* ignore */
+  }
+}
+
+let started = false
+
+export function startPolling() {
+  if (started) return
+  started = true
+  refreshStatus()
+  setInterval(refreshStatus, 2000)
+  refreshConfig()
+  setInterval(refreshConfig, 5000)
+}
+
+export function normalizePath(path: string): string {
+  return (path || '').toLowerCase().replace(/\\/g, '/')
+}

@@ -1,0 +1,10 @@
+# 默认按文本处理，Git 自行判断换行
+* text=auto
+
+# Windows 批处理必须是 CRLF，否则可能不执行
+*.bat text eol=crlf
+
+# 二进制资源
+*.png binary
+*.ico binary
+*.jpg binary

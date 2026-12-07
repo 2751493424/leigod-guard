@@ -1,0 +1,23 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 运行期数据（含 DPAPI 加密令牌、日志、截图）——绝不入库
+data/
+*.log
+
+# 前端
+frontend/node_modules/
+frontend/dist/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 工具与记忆
+.workbuddy/
+@AutomationLog.txt
