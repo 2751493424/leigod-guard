@@ -1,5 +1,9 @@
 # 雷神守护 (LeiGod Guard)
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0078D6.svg)](#注意事项)
+[![Python](https://img.shields.io/badge/python-3.13%2B-3776AB.svg)](https://www.python.org/)
+
 玩完游戏经常忘记关闭雷神加速器，导致加速时长白白流失？**雷神守护**会在游戏退出后自动调用雷神官方接口暂停加速时长，一秒都不浪费。
 
 ## 功能
@@ -336,3 +340,26 @@ cd frontend && npm install && npm run build
 - 「雷神在加速什么」读取的是客户端日志 `resources/llogs/main-<年>-<月>-<日>.log`。
   如果客户端升级后日志格式变了，程序会退化成「只按游戏进程判断」并在仪表盘提示读不到状态。
   雷神 webapi 的 `user_info` 只有账号和时长，**没有**当前加速游戏，所以只能读本地日志。
+
+## 许可证
+
+本项目基于 [GNU General Public License v3.0](LICENSE)（GPL-3.0）开源，
+Copyright © 2026 FrostStone。
+
+你可以自由地运行、学习、修改和再分发本程序，但有以下约束：
+
+- **衍生作品必须同样以 GPL-3.0 开源**——改了代码再发布，不能闭源；
+- **分发二进制时必须提供对应源码**（或写出获取源码的有效方式）；
+- 分发时须保留原始版权声明与许可声明，并标明修改过的地方；
+- 软件按「现状」提供，不附带任何担保。
+
+> 如果你希望自己的项目以更宽松的方式被商用，可以改用 MIT 或 Apache-2.0；
+> 想了解更多差异见 [GNU 官方 FAQ](https://www.gnu.org/licenses/gpl-faq.html)。
+
+## 免责声明
+
+本项目为个人自用工具，与雷神加速器官方**没有任何关系**，未获其授权或认可。
+
+- 它只调用你自己账号的官方接口，不修改、不破解客户端计费逻辑，也不绕过任何付费机制；
+- 界面同步依赖读取客户端窗口与模拟点击，客户端改版后可能失效，属于预期内的维护成本；
+- 请自行遵守雷神加速器的用户协议；因使用本工具产生的账号风险由使用者自行承担。
