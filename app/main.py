@@ -17,6 +17,13 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(BASE_DIR)
 sys.path.insert(0, BASE_DIR)
 
+# 打包成 exe 后上面这两行会算错（__file__ 在 _internal 解包目录里），
+# 所以以 runtime 为准：ROOT 是可写的安装目录，RESOURCE_DIR 是只读资源目录。
+import runtime  # noqa: E402
+
+ROOT = runtime.ROOT
+RESOURCE_DIR = runtime.RESOURCE_DIR
+
 
 def _ensure_streams():
     """pythonw 启动时没有可用控制台，pywebview 写日志会抛异常导致窗口秒退。
@@ -25,7 +32,15 @@ def _ensure_streams():
     sys.stdout 往往不是 None 而是**无效句柄**（写入即报错），所以不能用
     `is None` 判断，pythonw 模式下必须无条件重定向到 data/app.log。
     """
-    if os.name == "nt" and os.path.basename(sys.executable).lower() != "pythonw.exe":
+    # 打包成 exe 后 sys.stdout / stderr 一律是 None，任何 print 都会抛
+    # AttributeError: 'NoneType' object has no attribute 'write'，
+    # 所以 frozen 模式下必须无条件重定向，不能再看 exe 名字。
+    frozen = bool(getattr(sys, "frozen", False))
+    if (
+        os.name == "nt"
+        and not frozen
+        and os.path.basename(sys.executable).lower() != "pythonw.exe"
+    ):
         return  # 控制台模式，保留原始输出
     try:
         log_dir = os.path.join(ROOT, "data")
@@ -73,7 +88,7 @@ RENEW_RETRY_SECONDS = 6 * 3600
 # 内嵌浏览器用持久化数据目录：登录态能留下来，静默续期才有机会成功
 WEBVIEW_STORAGE = os.path.join(ROOT, "data", "webview")
 WINDOW_TITLE = f"{APP_NAME} · 自动暂停雷神加速时长"
-ICON_PATH = os.path.join(ROOT, "assets", "icon.ico")
+ICON_PATH = os.path.join(RESOURCE_DIR, "assets", "icon.ico")
 # 扫描结果里最多给多少条排队提取图标（其余留空，等用户添加后自然会补上）
 _SCAN_ICON_LIMIT = 60
 
@@ -1099,7 +1114,7 @@ _ICON_DIR = os.path.join(ROOT, "data", "icons")
 
 
 def _start_http_server() -> int:
-    dist_dir = os.path.join(ROOT, "frontend", "dist")
+    dist_dir = os.path.join(RESOURCE_DIR, "frontend", "dist")
     if not os.path.isdir(dist_dir) or not os.path.isfile(os.path.join(dist_dir, "index.html")):
         dist_dir = None
 
@@ -1174,13 +1189,15 @@ def _relaunch_elevated() -> bool:
     """以管理员权限重新启动自己，返回是否已把新实例拉起来。"""
     import ctypes
 
-    exe = sys.executable
-    script = os.path.join(BASE_DIR, "main.py")
-    # 启动参数要带过去：看门狗拉起时是 --minimized，提权后也得继续最小化
-    extra = " ".join(a for a in sys.argv[1:] if a.startswith("--"))
-    args = f'"{script}"' + (f" {extra}" if extra else "")
+    import runtime
+
+    exe = runtime.gui_exe()
+    # 启动参数要带过去：看门狗拉起时是 --minimized，提权后也得继续最小化。
+    # 源码模式要先给脚本路径，exe 模式直接把自己的路径当命令。
+    extra = [a for a in sys.argv[1:] if a.startswith("--")]
+    args = runtime.main_params(extra)
     try:
-        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args, ROOT, 1)
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args, runtime.ROOT, 1)
         return rc > 32  # >32 表示成功发起，否则是被拒绝/失败的错误码
     except Exception:  # noqa: BLE001
         return False
@@ -1188,6 +1205,15 @@ def _relaunch_elevated() -> bool:
 
 def main():
     global _API
+
+    # 打包版只有这一个入口：看门狗靠 --watcher 复用同一个 exe。
+    # 单独再打一个 watcher.exe 会让两份代码版本可能不一致，也会让
+    # 「以管理员重启」和「开机自启」的路径分成两套。
+    # 必须放在提权检查之前：看门狗自己会处理权限，不能被这里先提权成主程序。
+    if "--watcher" in sys.argv:
+        import watcher as watcher_mod
+
+        return watcher_mod.main()
 
     # 雷神客户端和 SDK 都以管理员权限运行，普通权限下 UIPI 会拦掉所有
     # 窗口消息和模拟输入，界面同步（点掉「停止加速」）就做不到。

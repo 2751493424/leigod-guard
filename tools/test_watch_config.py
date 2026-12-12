@@ -161,7 +161,8 @@ def t6_elevate_gate():
     # --once 是调试模式，源码里应当排除它
     src = io.open("app/watcher.py", encoding="utf-8").read()
     check("--once 不提权", '"--once" not in sys.argv' in src)
-    check("提权在拿互斥体之前", src.index("_relaunch_as_admin()") < src.index("sys.exit(watch())"))
+    # 入口已收进 main()，断言改成「提权在 watch() 之前」
+    check("提权在拿互斥体之前", src.index("_relaunch_as_admin()") < src.index("return watch()"))
 
 
 def main():

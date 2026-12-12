@@ -19,31 +19,27 @@ import subprocess
 import sys
 import time
 
+import runtime
+
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE_NAME = "LeigodGuard"
 TASK_NAME = "LeigodGuard"
 # 看门狗：雷神一启动就把主程序拉起来。它与主程序是两套自启，互不影响。
 WATCH_VALUE = "LeigodGuardWatcher"
 WATCH_TASK = "LeigodWatch"
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = runtime.ROOT
 
 _CREATE_NO_WINDOW = 0x08000000
 
 
 def _pythonw() -> str:
-    """优先用同目录下的 pythonw.exe（不弹黑框）。"""
-    exe = sys.executable or ""
-    if exe.lower().endswith("python.exe"):
-        candidate = exe[: -len("python.exe")] + "pythonw.exe"
-        if os.path.isfile(candidate):
-            return candidate
-    return exe
+    """优先用同目录下的 pythonw.exe（不弹黑框）；打包后就是本 exe。"""
+    return runtime.gui_exe()
 
 
 def command() -> str:
     """要执行的命令行。不带 --no-elevate：万一落到 Run 项，也要能自己提权。"""
-    main_py = os.path.join(ROOT, "app", "main.py")
-    return f'"{_pythonw()}" "{main_py}"'
+    return runtime.subprocess_quote(runtime.main_cmd())
 
 
 def _is_admin() -> bool:
@@ -207,8 +203,7 @@ def migrate() -> bool:
 
 # ------------------------------------------------------------ 看门狗（雷神启动即运行）
 def watch_command() -> str:
-    watcher_py = os.path.join(ROOT, "app", "watcher.py")
-    return f'"{_pythonw()}" "{watcher_py}"'
+    return runtime.subprocess_quote(runtime.watcher_cmd())
 
 
 _watch_cache = {"at": 0.0, "ok": False}
@@ -330,8 +325,7 @@ def _find_watcher_pid() -> int | None:
                 cl = p.info.get("cmdline") or []
             except Exception:  # noqa: BLE001
                 continue
-            joined = " ".join(str(c) for c in cl).lower()
-            if "watcher.py" in joined and ROOT.lower() in joined:
+            if runtime.is_watcher_cmdline(cl):
                 return int(p.info["pid"])
     except Exception:  # noqa: BLE001
         return None
@@ -348,8 +342,7 @@ def _kill_watcher() -> None:
                 cl = p.info.get("cmdline") or []
             except Exception:  # noqa: BLE001
                 continue
-            joined = " ".join(str(c) for c in cl).lower()
-            if "watcher.py" in joined and ROOT.lower() in joined:
+            if runtime.is_watcher_cmdline(cl):
                 try:
                     p.terminate()
                 except Exception:  # noqa: BLE001
@@ -370,7 +363,7 @@ def start_watcher_now() -> bool:
     try:
         # DETACHED_PROCESS：别让它跟着主程序退出（用户关掉界面后还要继续盯雷神）
         subprocess.Popen(
-            [_pythonw(), os.path.join(ROOT, "app", "watcher.py")],
+            runtime.watcher_cmd(),
             cwd=ROOT,
             close_fds=True,
             creationflags=0x00000008 | 0x00000200,

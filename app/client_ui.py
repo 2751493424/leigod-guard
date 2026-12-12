@@ -41,12 +41,15 @@ LEIGOD_NAMES = ("leigod.exe", "leigod_launcher.exe", "leishensdk.exe")
 LAUNCHER = "leigod_launcher.exe"
 MAIN_EXE = "leigod.exe"
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+import runtime
+
+ROOT = runtime.ROOT
 DATA_DIR = os.path.join(ROOT, "data")
 UIA_DUMP_PATH = os.path.join(DATA_DIR, "uia_dump.json")
 PAUSE_POINT_PATH = os.path.join(DATA_DIR, "pause_point.json")
 # 随软件分发的默认位置：别人装好后不用再示教一次；用户自己示教过的数据优先。
-DEFAULT_POINT_PATH = os.path.join(ROOT, "assets", "default_pause_point.json")
+# 打包后它在 _internal 里，是只读资源，所以要问 runtime 要资源目录。
+DEFAULT_POINT_PATH = os.path.join(runtime.RESOURCE_DIR, "assets", "default_pause_point.json")
 
 
 def is_admin() -> bool:

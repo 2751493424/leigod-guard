@@ -31,11 +31,12 @@ import subprocess
 import sys
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+import runtime
+
+ROOT = runtime.ROOT
 DATA_DIR = os.path.join(ROOT, "data")
 LOG_PATH = os.path.join(DATA_DIR, "watcher.log")
 STATE_PATH = os.path.join(DATA_DIR, "watcher_state.json")
-MAIN_PY = os.path.join(ROOT, "app", "main.py")
 
 # 判定"雷神在跑"用的进程名（宽口径，给 --once 之类用）
 LEIGOD_NAMES = {"leigod.exe", "leigod_launcher.exe", "leishensdk.exe"}
@@ -67,12 +68,8 @@ def _log(msg: str) -> None:
 
 
 def _pythonw() -> str:
-    exe = sys.executable or ""
-    if exe.lower().endswith("python.exe"):
-        cand = exe[: -len("python.exe")] + "pythonw.exe"
-        if os.path.isfile(cand):
-            return cand
-    return exe
+    """不弹黑框的解释器；打包后就是本 exe（统一走 runtime）。"""
+    return runtime.gui_exe()
 
 
 def _is_admin() -> bool:
@@ -94,10 +91,10 @@ def _relaunch_as_admin() -> bool:
     try:
         import ctypes
 
-        exe = _pythonw()
-        script = os.path.join(ROOT, "app", "watcher.py")
-        extra = " ".join(a for a in sys.argv[1:] if a.startswith("--"))
-        args = f'"{script}"' + (f" {extra}" if extra else "")
+        exe = runtime.gui_exe()
+        # 源码模式给的是脚本路径，exe 模式给的是 --watcher（同一个 exe 两种身份）
+        extra = [a for a in sys.argv[1:] if a.startswith("--") and a != "--watcher"]
+        args = runtime.watcher_params(extra)
         # nCmdShow=0：新实例没有窗口，避免闪一下
         rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args, ROOT, 0)
         return rc > 32  # >32 表示成功发起
@@ -203,7 +200,6 @@ def main_running() -> int | None:
 
 
 def _pid_by_cmdline() -> int | None:
-    root_tag = ROOT.lower()
     for p in _iter_procs():
         try:
             cl = p.info.get("cmdline") or []
@@ -211,8 +207,8 @@ def _pid_by_cmdline() -> int | None:
             continue
         if not cl:
             continue
-        joined = " ".join(str(c) for c in cl).lower()
-        if "main.py" in joined and root_tag in joined:
+        # 打包版主程序与看门狗是同一个 exe，只能靠 --watcher 区分
+        if runtime.is_main_cmdline(cl):
             try:
                 return int(p.info["pid"])
             except Exception:  # noqa: BLE001
@@ -246,9 +242,8 @@ def _save_state(state: dict) -> None:
 
 def launch(minimized: bool = True) -> bool:
     """把主程序拉起来（最小化）。"""
-    args = [_pythonw(), MAIN_PY]
-    if minimized:
-        args.append("--minimized")
+    extra = ["--minimized"] if minimized else []
+    args = runtime.main_cmd(extra)
     # DETACHED_PROCESS：看门狗被结束/注销时不连带杀掉主程序
     # CREATE_NEW_PROCESS_GROUP：不受同一控制台的 Ctrl+C 影响
     flags = 0x00000008 | 0x00000200
@@ -261,7 +256,9 @@ def launch(minimized: bool = True) -> bool:
         try:
             import ctypes
 
-            rc = ctypes.windll.shell32.ShellExecuteW(None, "open", _pythonw(), f'"{MAIN_PY}"', ROOT, 0)
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "open", runtime.gui_exe(), runtime.main_params(extra), ROOT, 0
+            )
             if rc > 32:
                 return True
             _log(f"ShellExecuteW 也失败：{rc}")
@@ -355,7 +352,8 @@ def watch(max_iters: int | None = None) -> int:
                 _log("同一会话连续失败，先放弃；下次雷神重启再试")
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """看门狗入口。exe 版由 main.py 的 --watcher 分支调用这里。"""
     # 提权必须发生在拿互斥体之前：否则原进程握着锁不放，提权实例一启动
     # 就因 ERROR_ALREADY_EXISTS 自行退出，等于什么都没做。
     # --once 是调试模式，不提权，方便在控制台看输出。
@@ -366,11 +364,15 @@ if __name__ == "__main__":
             import threading
 
             threading.Timer(3.0, lambda: os._exit(0)).start()
-            sys.exit(0)
+            return 0
 
     if "--once" in sys.argv:
-        sys.exit(once())
+        return once()
     try:
-        sys.exit(watch())
+        return watch()
     except KeyboardInterrupt:
-        sys.exit(0)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

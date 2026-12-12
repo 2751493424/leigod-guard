@@ -91,16 +91,38 @@
 
 ## 使用方法
 
-### 首次运行
+### 方式一：下载便携版（推荐）
+
+到 [Releases](https://github.com/2751493424/leigod-guard/releases/latest) 下载
+`LeigodGuard-v*-win64.zip`，解压后双击 `LeigodGuard.exe` 即可，**不需要装 Python**。
+
+- 首次运行会在同目录生成 `data/`，配置、日志、令牌都在里面
+- `LeigodGuard.exe` 必须和 `_internal/` 放在一起，别单独拷走
+- 卸载就是关掉程序、删掉整个文件夹（记得先在设置页关掉自启）
+
+### 方式二：从源码运行
 
 1. 双击 `run.bat`（首次会自动创建虚拟环境并安装依赖）
-2. 进入「设置」页，点击 **打开雷神官网登录**——会弹出内嵌浏览器窗口
+2. 进入「设置」页，点击 **登录雷神官网**——会弹出内嵌浏览器窗口
 3. 在弹窗中完成雷神账号登录（含验证码），登录成功后令牌自动保存、窗口自动关闭
 4. 进入「扫描添加」页，点击 **开始扫描**，识别磁盘上的游戏
 5. 把想监控的游戏逐个「添加」或「一键添加全部」
 6. 完成！之后玩游戏→退出，程序会在宽限期后自动暂停时长
 
-> 令牌约 7 天过期，届时仪表盘会提示，回「设置」重新打开登录窗口刷新一次即可（也支持手动粘贴 account_token）。
+> 令牌约 7 天过期。到期前 1 天程序会自动续一次：能复用浏览器登录态就静默完成，
+> 不行才弹登录窗（你过一次验证码）。累计自动续期 90 天后强制人工重登一次，
+> 避免令牌被长期劫持。
+
+### 自己打包 exe
+
+```bash
+cd frontend && npm run build && cd ..
+.venv/Scripts/python.exe -m pip install pyinstaller
+.venv/Scripts/python.exe tools/build_exe.py
+```
+
+产物在 `build/pack/LeigodGuard/` 和 `build/LeigodGuard-v<版本>-win64.zip`。
+脚本会把前端 `dist` 与 `assets` 打进 `_internal`，并在包内附一份 `使用说明.txt`。
 
 ### 日常使用
 

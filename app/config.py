@@ -10,7 +10,11 @@ import uuid
 
 import secure_store
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 数据目录必须是「exe 旁边」而不是解包临时目录，否则打包后配置、日志、
+# 令牌全写进 _internal 里，程序一关就丢。统一由 runtime 判断运行形态。
+import runtime
+
+ROOT = runtime.ROOT
 DATA_DIR = os.path.join(ROOT, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 EVENTS_PATH = os.path.join(DATA_DIR, "events.jsonl")
