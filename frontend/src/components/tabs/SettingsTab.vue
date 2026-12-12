@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
+  ExternalLinkIcon,
   KeyRoundIcon,
   LogInIcon,
   MousePointerClickIcon,
+  RefreshCwIcon,
   RotateCcwIcon,
   SaveIcon,
   ScanSearchIcon,
+  SlidersHorizontalIcon,
   ShieldCheckIcon,
   Trash2Icon,
   TriangleAlertIcon,
@@ -14,8 +17,8 @@ import {
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
@@ -50,6 +53,50 @@ watch(
 
 const leigod = computed(() => store.status?.monitor?.leigod ?? null)
 const shutdownGuard = computed(() => !!store.status?.shutdown_guard)
+const tokenStatus = computed(() => store.status?.token ?? null)
+
+// 到期续期：开关直接落配置，值以后端为准
+const renewEnabled = computed({
+  get: () => !!store.settings?.token_renew_enabled,
+  set: (value: boolean) => {
+    void toggleTokenRenew(value)
+  },
+})
+
+const renewPending = ref(false)
+
+async function toggleTokenRenew(enabled: boolean) {
+  try {
+    await apiCall('set_token_renew', enabled)
+    await refreshConfig()
+  } catch (e) {
+    notice.error('设置失败', String(e))
+    refreshConfig()
+  }
+}
+
+// 剩余时间文案：天级＞小时级＞即将过期
+const tokenRemainText = computed(() => {
+  const t = tokenStatus.value
+  if (!t || !t.configured || !t.issued_at) return ''
+  if (t.expired) return '已过期'
+  if (t.remain_days >= 1) return `剩余 ${Math.ceil(t.remain_days)} 天`
+  if (t.remain_hours > 0) return `剩余 ${t.remain_hours} 小时`
+  return '即将过期'
+})
+
+async function renewTokenNow() {
+  if (renewPending.value) return
+  renewPending.value = true
+  try {
+    await apiCall('renew_token', false)
+    notice.info('正在尝试续期', '能静默完成就无需操作；需要验证码时会自动弹出登录窗口')
+  } catch (e) {
+    notice.error('无法续期', String(e))
+  } finally {
+    renewPending.value = false
+  }
+}
 
 const autostart = computed({
   get: () => !!store.settings?.autostart,
@@ -60,16 +107,6 @@ const autostart = computed({
 
 // 字段缺失时（旧后端）按「有权限」处理，避免误提示
 const elevated = computed(() => store.settings?.elevated !== false)
-const autostartMode = computed(() => store.settings?.autostart_mode ?? '')
-const autostartHint = computed(() => {
-  if (!store.settings?.autostart) {
-    return '关机后重新开机自动运行，便于补上「关机时没来得及暂停」的时长（以最高权限启动）'
-  }
-  if (autostartMode.value === 'task') {
-    return '已用计划任务以最高权限启动，开机后可以直接同步雷神界面'
-  }
-  return '当前是普通权限启动，界面同步会失败；关掉再打开一次自启即可升级为最高权限'
-})
 
 const restartPending = ref(false)
 
@@ -111,18 +148,6 @@ const watchLeigod = computed({
   set: (value: boolean) => {
     void toggleWatchLeigod(value)
   },
-})
-
-const watchHint = computed(() => {
-  if (!store.settings?.watch_leigod) {
-    return '平时不用打开本程序：雷神一启动就自动运行它，并直接收进任务栏。与下面的「开机自动启动」二选一即可'
-  }
-  if (store.settings?.watch_leigod_mode === 'task') {
-    return store.settings?.watcher_running
-      ? '已生效：雷神启动时会自动运行本工具，以最高权限启动（界面同步可用）。雷神开着时手动关掉本程序不会再被拉起'
-      : '已注册，但看门狗暂时没在跑；关掉再打开一次开关即可立刻启动'
-  }
-  return '已生效，但当前是普通权限；关掉再打开一次开关可升级为最高权限（界面同步需要）'
 })
 
 async function toggleWatchLeigod(enabled: boolean) {
@@ -172,6 +197,18 @@ async function testToken() {
     notice.success('令牌有效', r.info?.username ? `${r.info.username} · 当前${paused}` : '')
   } catch (e) {
     notice.error('令牌无效或已过期', String(e))
+  }
+}
+
+const projectUrl = computed(() => store.settings?.project_url || 'https://github.com/2751493424/leigod-guard')
+// 只显示 owner/repo，比整串 URL 干净
+const projectLabel = computed(() => projectUrl.value.replace(/^https?:\/\/github\.com\//, ''))
+
+async function openProject() {
+  try {
+    await apiCall('open_url', projectUrl.value)
+  } catch (e) {
+    notice.error('打不开浏览器', String(e))
   }
 }
 
@@ -341,17 +378,16 @@ async function resetAll() {
 </script>
 
 <template>
-  <div class="grid gap-5 lg:grid-cols-2">
+  <div class="grid items-start gap-5 lg:grid-cols-2">
     <!-- 账号令牌 -->
-    <Card>
+    <Card class="card-sheen lg:col-start-1 lg:row-start-1">
       <CardHeader>
-        <CardTitle class="flex items-center gap-2">
-          <KeyRoundIcon class="size-5" />
+        <CardTitle class="flex items-center gap-2.5">
+          <span class="bg-primary/15 text-primary flex size-7 items-center justify-center rounded-lg">
+            <KeyRoundIcon class="size-4" />
+          </span>
           雷神账号令牌
         </CardTitle>
-        <CardDescription>
-          雷神官网登录已加验证码，需要通过令牌(account_token)调用暂停接口
-        </CardDescription>
       </CardHeader>
       <CardContent class="flex flex-col gap-4">
         <div class="flex flex-wrap items-center gap-2">
@@ -360,23 +396,33 @@ async function resetAll() {
             <Badge :variant="leigod.token_valid === false ? 'destructive' : 'default'">
               {{ leigod.token_valid === false ? '已失效' : leigod.token_valid === true ? '有效' : '未验证' }}
             </Badge>
+            <Badge v-if="tokenRemainText" :variant="tokenStatus?.expiring ? 'destructive' : 'outline'">
+              {{ tokenRemainText }}
+            </Badge>
           </template>
           <Badge v-else variant="destructive">未配置</Badge>
-          <span class="text-muted-foreground text-xs">令牌约 7 天过期，过期后重新登录一次即可</span>
         </div>
 
-        <p class="text-muted-foreground flex items-center gap-1.5 text-xs">
-          <ShieldCheckIcon class="size-3.5 shrink-0" />
-          令牌以加密形式保存，仅当前 Windows 账户可解密；换账户或换机器后需重新登录
-        </p>
+        <Alert v-if="tokenStatus?.limit_reached" variant="destructive">
+          <AlertTitle>自动续期已累计 {{ tokenStatus.max_days }} 天</AlertTitle>
+          <AlertDescription>
+            <Button class="self-start" size="sm" @click="openLogin">重新登录一次</Button>
+          </AlertDescription>
+        </Alert>
+
+        <Alert v-else-if="tokenStatus?.needs_manual">
+          <AlertTitle>令牌快到期，需要登录一次</AlertTitle>
+          <AlertDescription>
+            <Button class="self-start" size="sm" :disabled="renewPending" @click="renewTokenNow">
+              去续期
+            </Button>
+          </AlertDescription>
+        </Alert>
 
         <Button size="lg" @click="openLogin">
           <LogInIcon data-icon="inline-start" />
-          打开雷神官网登录（推荐 · 自动抓取令牌）
+          登录雷神官网
         </Button>
-        <p class="text-muted-foreground text-xs">
-          会弹出内嵌浏览器窗口，完成登录（含验证码）后自动保存令牌并关闭窗口
-        </p>
 
         <Separator />
 
@@ -396,27 +442,36 @@ async function resetAll() {
                 保存
               </Button>
             </div>
-            <FieldDescription>
-              获取方式：浏览器登录 leigod.com 后按 F12，在 Console 执行
-              <code class="bg-muted rounded px-1 py-0.5 font-mono text-[11px]">
-                JSON.parse(localStorage.getItem('account_token')).account_token
-              </code>
-            </FieldDescription>
           </Field>
         </FieldGroup>
 
-        <Button variant="ghost" size="sm" class="self-start" :disabled="!leigod?.configured" @click="testToken">
-          <ShieldCheckIcon data-icon="inline-start" />
-          检测当前令牌
-        </Button>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button variant="ghost" size="sm" :disabled="!leigod?.configured" @click="testToken">
+            <ShieldCheckIcon data-icon="inline-start" />
+            检测当前令牌
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            :disabled="!leigod?.configured || renewPending || tokenStatus?.limit_reached"
+            @click="renewTokenNow"
+          >
+            <RefreshCwIcon data-icon="inline-start" />
+            {{ renewPending ? '续期中…' : '续期令牌' }}
+          </Button>
+        </div>
       </CardContent>
     </Card>
 
     <!-- 守护参数 -->
-    <Card>
+    <Card class="card-sheen lg:col-start-2 lg:row-span-2 lg:row-start-1">
       <CardHeader>
-        <CardTitle>守护参数</CardTitle>
-        <CardDescription>调整监控灵敏度与自动暂停行为</CardDescription>
+        <CardTitle class="flex items-center gap-2.5">
+          <span class="bg-muted text-muted-foreground flex size-7 items-center justify-center rounded-lg">
+            <SlidersHorizontalIcon class="size-4" />
+          </span>
+          守护参数
+        </CardTitle>
       </CardHeader>
       <CardContent class="flex flex-col gap-5">
         <FieldGroup>
@@ -429,9 +484,6 @@ async function resetAll() {
               :min="0"
               :max="3600"
             />
-            <FieldDescription>
-              游戏退出后等待多少秒再自动暂停，防止误判或临时重启游戏（建议 60 ~ 300）
-            </FieldDescription>
           </Field>
 
           <Field>
@@ -443,17 +495,11 @@ async function resetAll() {
               :min="2"
               :max="60"
             />
-            <FieldDescription>检测游戏进程的频率，越小响应越快（建议 3 ~ 10）</FieldDescription>
           </Field>
 
           <Field>
             <div class="flex items-center justify-between gap-4">
-              <div class="min-w-0">
-                <FieldLabel>游戏启动时自动恢复加速</FieldLabel>
-                <FieldDescription>
-                  开始游戏时若时长处于暂停状态，自动调用恢复接口，免手动操作
-                </FieldDescription>
-              </div>
+              <FieldLabel>游戏启动时自动恢复加速</FieldLabel>
               <Switch v-model="form.auto_recover" />
             </div>
           </Field>
@@ -462,16 +508,7 @@ async function resetAll() {
             <div class="flex items-start justify-between gap-4">
               <div class="min-w-0">
                 <FieldLabel>暂停后用点击同步雷神界面</FieldLabel>
-                <FieldDescription>
-                  暂停时长始终由官方接口完成（最准）。这一步只管界面：优先按示教位置点雷神上方的
-                  「暂停时长」+ 弹窗「确定」，让界面立刻显示已暂停，不用重启客户端。
-                  点击时会短暂切到雷神，点完立刻把原来的窗口和鼠标位置还给你，不抢焦点；
-                  雷神最小化或收在托盘时会先自动调出来点，点完再收回原样，不用你手动打开。
-                  只会点红底的「暂停时长」：那位置变成蓝色「开始时长」就绝不点击，也不会重复点第二次。
-                  按钮位置已内置在软件里，别人装了也能直接用；
-                  位置对不上时再点「学习」重教一次。下面的「暂停加速」只停游戏不停计时，绝不能点
-                </FieldDescription>
-                <div class="mt-2 flex flex-wrap items-center gap-2">
+                <div class="mt-3 flex flex-wrap items-center gap-2">
                   <Button variant="outline" size="sm" :disabled="probePending" @click="testPauseButton">
                     <ScanSearchIcon />
                     测试识别
@@ -502,10 +539,6 @@ async function resetAll() {
             <div class="flex items-center justify-between gap-4">
               <div class="min-w-0">
                 <FieldLabel>界面还是不一致时重启客户端</FieldLabel>
-                <FieldDescription>
-                  点界面失败（客户端改版、界面不在加速页）时，重启一次客户端让它重新读账号状态
-                  （约 10 秒，仅在没有游戏运行、账号已暂停时执行）
-                </FieldDescription>
               </div>
               <Switch v-model="form.auto_refresh_client" />
             </div>
@@ -515,7 +548,6 @@ async function resetAll() {
             <div class="flex items-center justify-between gap-4">
               <div class="min-w-0">
                 <FieldLabel>雷神启动时自动运行本工具</FieldLabel>
-                <FieldDescription>{{ watchHint }}</FieldDescription>
               </div>
               <Switch v-model="watchLeigod" />
             </div>
@@ -525,9 +557,17 @@ async function resetAll() {
             <div class="flex items-center justify-between gap-4">
               <div class="min-w-0">
                 <FieldLabel>开机自动启动</FieldLabel>
-                <FieldDescription>{{ autostartHint }}</FieldDescription>
               </div>
               <Switch v-model="autostart" />
+            </div>
+          </Field>
+
+          <Field>
+            <div class="flex items-center justify-between gap-4">
+              <div class="min-w-0">
+                <FieldLabel>令牌到期前自动续期</FieldLabel>
+              </div>
+              <Switch v-model="renewEnabled" />
             </div>
           </Field>
         </FieldGroup>
@@ -542,11 +582,7 @@ async function resetAll() {
             <TriangleAlertIcon class="size-4" />
             当前是普通权限，界面同步用不了
           </AlertTitle>
-          <AlertDescription class="flex flex-col gap-2">
-            <span>
-              雷神客户端以管理员身份运行，需要同级权限才能点「暂停时长」。时长暂停本身由官方接口完成，
-              不受影响，只是客户端界面不会跟着变成「已暂停」。点下面按钮重启程序即可。
-            </span>
+          <AlertDescription>
             <Button
               class="self-start"
               size="sm"
@@ -559,48 +595,60 @@ async function resetAll() {
           </AlertDescription>
         </Alert>
 
-        <Alert>
-          <AlertTitle class="flex items-center gap-2">
-            <ShieldCheckIcon class="size-4" />
-            关机保护：{{ shutdownGuard ? '已生效' : '未生效' }}
-          </AlertTitle>
-          <AlertDescription class="flex flex-col gap-1.5">
-            <span>
-              关机 / 注销 / 睡眠前，系统会先通知本程序，程序会抢在这几秒里把加速时长暂停，
-              所以「玩完直接关机」也不会白烧时长。
-            </span>
-            <span>
-              若遇到断电、蓝屏、任务管理器强杀等来不及通知的情况，下次启动检测到残留会立刻补一次暂停。
-            </span>
-          </AlertDescription>
-        </Alert>
+        <Separator />
 
-        <Alert>
-          <AlertTitle>工作原理</AlertTitle>
-          <AlertDescription>
-            程序按设定间隔检测受监控游戏的进程；游戏全部退出并度过宽限期后，
-            调用雷神官方接口暂停时长计时。所有数据只留在本机，不会上传到任何服务器。
-          </AlertDescription>
-        </Alert>
+        <div class="flex items-center justify-between gap-4">
+          <span class="flex items-center gap-2 text-sm font-medium">
+            <ShieldCheckIcon class="text-muted-foreground size-4" />
+            关机保护
+          </span>
+          <Badge :variant="shutdownGuard ? 'secondary' : 'destructive'">
+            {{ shutdownGuard ? '已生效' : '未生效' }}
+          </Badge>
+        </div>
+
+        <Button
+          variant="ghost"
+          class="h-auto w-full justify-between gap-3 px-2 py-2"
+          @click="openProject"
+        >
+          <span class="flex min-w-0 items-center gap-2">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              class="text-muted-foreground size-4 shrink-0"
+              aria-hidden="true"
+            >
+              <path
+                d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"
+              />
+              <path d="M9 18c-4.51 2-5-2-7-2" />
+            </svg>
+            <span class="truncate text-sm font-medium">{{ projectLabel }}</span>
+          </span>
+          <ExternalLinkIcon class="text-muted-foreground size-4 shrink-0" />
+        </Button>
       </CardContent>
     </Card>
 
     <!-- 重置 -->
-    <Card class="lg:col-span-2">
+    <Card class="card-sheen lg:col-start-1 lg:row-start-2">
       <CardHeader>
-        <CardTitle class="flex items-center gap-2">
-          <RotateCcwIcon class="size-5" />
+        <CardTitle class="flex items-center gap-2.5">
+          <span class="bg-muted text-muted-foreground flex size-7 items-center justify-center rounded-lg">
+            <RotateCcwIcon class="size-4" />
+          </span>
           重置与清理
         </CardTitle>
-        <CardDescription>出问题想从头来过时用，每一项都会先弹窗确认</CardDescription>
       </CardHeader>
       <CardContent class="flex flex-col gap-4">
         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div class="min-w-0">
             <p class="text-sm font-medium">恢复默认参数</p>
-            <p class="text-muted-foreground mt-0.5 text-xs">
-              轮询 5 秒、宽限期 120 秒、自动恢复开启；保留游戏列表与账号令牌
-            </p>
           </div>
           <Button variant="outline" class="shrink-0 self-start sm:self-auto" @click="resetSettings">
             <RotateCcwIcon data-icon="inline-start" />
@@ -615,9 +663,6 @@ async function resetAll() {
             <p class="text-sm font-medium">
               清空游戏列表
               <span class="text-muted-foreground font-normal">（当前 {{ gameCount }} 个）</span>
-            </p>
-            <p class="text-muted-foreground mt-0.5 text-xs">
-              移除全部监控游戏，其余设置和账号保持不变
             </p>
           </div>
           <Button
@@ -636,9 +681,6 @@ async function resetAll() {
         <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div class="min-w-0">
             <p class="text-sm font-medium">完全重置</p>
-            <p class="text-muted-foreground mt-0.5 text-xs">
-              清空游戏、删除账号令牌、参数恢复默认、清空运行记录，并关闭开机自启
-            </p>
           </div>
           <Button variant="destructive" class="shrink-0 self-start sm:self-auto" @click="resetAll">
             <TriangleAlertIcon data-icon="inline-start" />

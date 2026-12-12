@@ -10,7 +10,7 @@ import {
 import GameIcon from '@/components/GameIcon.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
   Empty,
   EmptyContent,
@@ -46,7 +46,6 @@ const picking = ref(false)
 const refreshing = ref(false)
 
 const games = computed(() => store.settings?.games ?? [])
-const iconCount = computed(() => games.value.filter((g) => !!g.icon).length)
 
 async function pickExe() {
   if (picking.value) return
@@ -108,9 +107,6 @@ async function refreshIcons() {
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
         <h2 class="text-lg font-semibold tracking-tight">我的游戏</h2>
-        <p class="text-muted-foreground text-sm">
-          这些游戏退出后，将自动暂停雷神加速时长
-        </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <Tabs v-model="view" class="shrink-0">
@@ -132,15 +128,11 @@ async function refreshIcons() {
       </div>
     </div>
 
-    <Card>
+    <Card class="card-sheen">
       <CardHeader>
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div class="min-w-0">
             <CardTitle>监控列表</CardTitle>
-            <CardDescription>
-              共 {{ games.length }} 个游戏
-              <span v-if="games.length"> · 已识别图标 {{ iconCount }} 个</span>
-            </CardDescription>
           </div>
           <Button
             variant="ghost"

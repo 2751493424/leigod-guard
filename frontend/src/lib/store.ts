@@ -53,12 +53,32 @@ export interface MonitorStatus {
   accel?: AccelStatus
 }
 
+/** 令牌有效期与续期状态（token 不含到期时间，按签发时间倒推 7 天） */
+export interface TokenStatus {
+  configured: boolean
+  issued_at: number
+  age_days: number
+  remain_days: number
+  remain_hours: number
+  expiring: boolean
+  expired: boolean
+  renew_enabled: boolean
+  cycle_days: number
+  max_days: number
+  limit_reached: boolean
+  renewing: boolean
+  /** 自动续期弹过窗但还没登录，需要手动处理 */
+  needs_manual: boolean
+  lifetime_days: number
+}
+
 export interface AppStatus {
   app: { name: string; version: string }
   monitor: MonitorStatus
   games_count: number
   enabled_count: number
   token_configured: boolean
+  token?: TokenStatus
   /** 关机/睡眠前的抢暂停钩子是否挂上 */
   shutdown_guard?: boolean
   events: EventItem[]
@@ -82,6 +102,10 @@ export interface AppSettings {
   watcher_running?: boolean
   /** 当前进程是否具备管理员权限 */
   elevated?: boolean
+  /** 开源仓库地址（后端给出，避免前端硬编码） */
+  project_url?: string
+  /** 令牌到期前自动续期 */
+  token_renew_enabled?: boolean
   token_configured: boolean
   token_masked: string
 }

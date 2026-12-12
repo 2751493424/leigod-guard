@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import {
-  ClockIcon,
   Gamepad2Icon,
   HourglassIcon,
   PauseIcon,
@@ -9,71 +8,74 @@ import {
   RadioIcon,
   RefreshCwIcon,
   ShieldCheckIcon,
-  TimerIcon,
 } from '@lucide/vue'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Card,
-  CardAction,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Progress } from '@/components/ui/progress'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { Spinner } from '@/components/ui/spinner'
+import GameIcon from '@/components/GameIcon.vue'
 import { apiCall } from '@/lib/api'
 import { notice } from '@/lib/notice'
 import { refreshStatus, store, type EventItem } from '@/lib/store'
+import { cn } from '@/lib/utils'
 
 const monitor = computed(() => store.status?.monitor ?? null)
 const leigod = computed(() => monitor.value?.leigod ?? null)
 const accel = computed(() => monitor.value?.accel ?? null)
 
-/** 雷神客户端当前在加速什么（读客户端日志得到的实时状态） */
-const accelState = computed(() => {
-  const a = accel.value
-  if (!a || !a.client_running) {
-    return { text: '雷神加速器未运行', tone: 'idle' as const, detail: '' }
-  }
-  const paused = leigod.value?.paused === true
-  if (a.accelerating && a.game_name) {
-    // 暂停是通过官方接口做的，客户端界面可能还停在「加速中」，别让人以为没生效
-    if (paused) {
-      return {
-        text: `已暂停计时（客户端仍显示加速中：${a.game_name}）`,
-        tone: 'idle' as const,
-        detail: '时长由官方接口暂停，随后点客户端「暂停时长」+「确定」同步界面；同步按钮也会尝试点击',
-      }
-    }
-    return {
-      text: `正在加速：${a.game_name}`,
-      tone: 'active' as const,
-      detail: a.line_name || '',
-    }
-  }
-  if (!a.log_found) {
-    return { text: '读不到客户端加速状态，将仅按游戏进程判断', tone: 'warn' as const, detail: '' }
-  }
-  return { text: '客户端已开启，当前没有加速中的游戏', tone: 'idle' as const, detail: '' }
+/** 运行中的游戏（带上 exe 提取出来的图标） */
+const runningGames = computed(() => {
+  const names = monitor.value?.running_games ?? []
+  const all = store.settings?.games ?? []
+  return names.map((name) => ({
+    name,
+    icon: all.find((g) => g.name === name)?.icon ?? '',
+  }))
 })
 
-const timeStateText = computed(() => {
-  if (!leigod.value?.configured) return '未绑定账号'
-  if (leigod.value.paused === true) return '已暂停 · 时长正在节省'
-  if (leigod.value.paused === false) return '加速中 · 时长正在消耗'
-  return '状态未知'
+/** 时长状态：只留一个词 */
+const timeBadge = computed(() => {
+  if (!leigod.value?.configured) return { label: '未绑定', variant: 'outline' as const }
+  if (leigod.value.paused === true) return { label: '已暂停', variant: 'secondary' as const }
+  if (leigod.value.paused === false) return { label: '消耗中', variant: 'destructive' as const }
+  return { label: '未知', variant: 'outline' as const }
 })
 
-const monitorStateText = computed(() => {
+/** 监控状态：待机 / 运行中 / 宽限 n s */
+const monitorText = computed(() => {
   const m = monitor.value
-  if (!m) return ''
+  if (!m) return '待机'
   if (m.state === 'playing') return '游戏运行中'
-  if (m.state === 'grace') return `游戏已退出，${m.grace_remaining}s 后自动暂停`
-  return '待机中 · 等待游戏启动'
+  if (m.state === 'grace') return `宽限期 ${m.grace_remaining}s`
+  return '待机'
+})
+
+const stateColor = computed(() => {
+  const s = monitor.value?.state
+  if (s === 'playing') return 'text-primary'
+  if (s === 'grace') return 'text-destructive'
+  return 'text-muted-foreground'
+})
+
+const gracePercent = computed(() => {
+  const m = monitor.value
+  if (!m || m.state !== 'grace' || !m.grace_seconds) return 0
+  return Math.max(0, Math.min(100, (m.grace_remaining / m.grace_seconds) * 100))
+})
+
+/** 雷神客户端在干什么 */
+const accelText = computed(() => {
+  const a = accel.value
+  if (!a || !a.client_running) return '雷神客户端未运行'
+  if (a.accelerating && a.game_name) {
+    return leigod.value?.paused ? `已暂停 · ${a.game_name}` : `加速中 · ${a.game_name}`
+  }
+  if (!a.log_found) return '客户端状态未知'
+  return '客户端空闲'
 })
 
 /** 剩余时长偏少（不足 1 小时）时高亮提醒 */
@@ -102,6 +104,8 @@ const typeMeta: Record<string, { label: string; variant: 'default' | 'secondary'
   auto_add: { label: '自动识别', variant: 'default' },
   auto_add_fail: { label: '识别失败', variant: 'destructive' },
   orphan_accel: { label: '残留加速', variant: 'secondary' },
+  grace_ignored: { label: '宽限期内', variant: 'outline' },
+  grace_cancelled: { label: '宽限期取消', variant: 'default' },
   accel_blind: { label: '状态提示', variant: 'outline' },
   pause_shutdown: { label: '关机暂停', variant: 'default' },
   startup_pause: { label: '开机补暂停', variant: 'default' },
@@ -161,197 +165,173 @@ async function doRecover() {
     <p class="text-sm">正在连接后端服务…</p>
   </div>
 
-  <div v-else class="flex flex-col gap-5">
-    <div class="grid gap-5 lg:grid-cols-5">
-      <!-- 时长状态卡 -->
-      <Card class="lg:col-span-3">
+  <div v-else class="flex flex-col gap-4">
+    <div class="grid gap-4 lg:grid-cols-5">
+      <!-- 时长状态：左侧主卡 -->
+      <Card class="card-sheen lg:col-span-3">
         <CardHeader>
-          <CardTitle class="flex items-center gap-2">
-            <ShieldCheckIcon class="text-primary size-5" />
-            加速时长状态
+          <CardTitle class="flex items-center gap-2.5 text-base">
+            <span class="bg-primary/15 text-primary flex size-7 items-center justify-center rounded-lg">
+              <ShieldCheckIcon class="size-4" />
+            </span>
+            加速时长
           </CardTitle>
-          <CardDescription>
-            {{ leigod?.username ? `账号：${leigod.username}` : '尚未绑定雷神账号' }}
-            <template v-if="leigod?.expire_text">
-              · 有效期至 {{ leigod.expire_text }}
-            </template>
-          </CardDescription>
           <CardAction class="flex gap-2">
             <Button size="sm" :disabled="!leigod?.configured" @click="doPause">
               <PauseIcon data-icon="inline-start" />
-              立即暂停
+              暂停
             </Button>
             <Button size="sm" variant="outline" :disabled="!leigod?.configured" @click="doRecover">
               <PlayIcon data-icon="inline-start" />
-              立即恢复
+              恢复
             </Button>
           </CardAction>
         </CardHeader>
-        <CardContent class="flex flex-col gap-4">
-          <div class="flex items-center gap-4">
-            <div
-              class="flex size-14 shrink-0 items-center justify-center rounded-2xl"
-              :class="leigod?.paused === true
-                ? 'bg-primary/15 text-primary'
-                : leigod?.paused === false
-                  ? 'bg-destructive/15 text-destructive'
-                  : 'bg-muted text-muted-foreground'"
-            >
-              <TimerIcon class="size-7" />
-            </div>
-            <div class="min-w-0">
-              <p class="text-2xl font-semibold tracking-tight">
-                {{ timeStateText }}
-              </p>
-              <p class="text-muted-foreground mt-1 text-sm">
-                监控 {{ store.status.games_count }} 个游戏
-                （启用 {{ store.status.enabled_count }} 个）
-              </p>
-            </div>
-          </div>
+
+        <CardContent class="flex flex-1 flex-col gap-5">
+          <!-- 剩余时长 + 状态 -->
           <div
-            class="border-border/60 flex items-center justify-between gap-3 rounded-xl border px-4 py-3"
-            :class="remainLow ? 'bg-destructive/10 border-destructive/40' : 'bg-muted/40'"
+            class="from-primary/15 via-primary/5 flex items-center justify-between gap-4 rounded-xl bg-gradient-to-br to-transparent px-5 py-4 ring-1 ring-primary/15"
           >
-            <div class="text-muted-foreground flex items-center gap-2 text-sm">
-              <HourglassIcon class="size-4" />
-              剩余可用时长
-            </div>
-            <div class="flex items-center gap-2">
+            <div class="flex min-w-0 flex-col gap-1">
+              <span class="text-muted-foreground flex items-center gap-1.5 text-sm">
+                <HourglassIcon class="size-4" />
+                剩余可用时长
+              </span>
               <span
-                class="text-xl font-semibold tracking-tight tabular-nums"
+                class="text-4xl leading-none font-semibold tracking-tight tabular-nums"
                 :class="remainLow ? 'text-destructive' : ''"
               >
                 {{ leigod?.remain_text || '—' }}
               </span>
-              <Badge v-if="remainLow" variant="destructive">余量不足 1 小时</Badge>
+            </div>
+            <Badge :variant="timeBadge.variant" class="shrink-0">
+              {{ timeBadge.label }}
+            </Badge>
+          </div>
+
+          <!-- 运行中的游戏（图标 + 名称） -->
+          <div class="flex flex-col gap-3">
+            <div class="flex flex-wrap gap-2.5">
+              <div
+                v-for="game in runningGames"
+                :key="game.name"
+                class="bg-muted/30 ring-foreground/10 hover:bg-muted/50 flex items-center gap-3 rounded-xl py-2 pr-4 pl-2 ring-1 transition-colors"
+              >
+                <GameIcon
+                  :game="game"
+                  size-class="size-10"
+                  rounded-class="rounded-lg"
+                  fallback-text-class="text-sm"
+                />
+                <span class="max-w-44 truncate text-sm font-medium">{{ game.name }}</span>
+              </div>
+              <div
+                v-if="!runningGames.length"
+                class="border-border text-muted-foreground flex flex-1 items-center justify-center gap-2 rounded-xl border border-dashed py-4 text-sm"
+              >
+                <Gamepad2Icon class="size-4" />
+                暂无游戏运行
+              </div>
             </div>
           </div>
+
           <Alert v-if="leigod?.last_error" variant="destructive">
             <AlertTitle>雷神接口异常</AlertTitle>
             <AlertDescription>{{ leigod.last_error }}</AlertDescription>
           </Alert>
           <Alert v-else-if="leigod && leigod.configured && leigod.token_valid === false" variant="destructive">
-            <AlertTitle>账号令牌可能已失效</AlertTitle>
-            <AlertDescription>
-              令牌约 7 天过期，请到「设置」重新打开登录窗口刷新一次即可。
-            </AlertDescription>
+            <AlertTitle>账号令牌已失效</AlertTitle>
+            <AlertDescription>令牌约 7 天过期，请到「设置」重新登录一次。</AlertDescription>
           </Alert>
           <Alert v-else-if="!store.status.token_configured">
-            <AlertTitle>第一步：绑定雷神账号</AlertTitle>
-            <AlertDescription>
-              到「设置」打开雷神官网登录窗口，登录成功后令牌自动保存，守护功能即可生效。
-            </AlertDescription>
+            <AlertTitle>还没有绑定雷神账号</AlertTitle>
+            <AlertDescription>到「设置」登录雷神官网，令牌会自动保存。</AlertDescription>
           </Alert>
         </CardContent>
       </Card>
 
-      <!-- 游戏监控卡 -->
-      <Card class="lg:col-span-2">
+      <!-- 监控状态：右侧卡 -->
+      <Card class="card-sheen lg:col-span-2">
         <CardHeader>
-          <CardTitle class="flex items-center gap-2">
-            <Gamepad2Icon class="size-5" />
+          <CardTitle class="flex items-center gap-2.5 text-base">
+            <span class="bg-muted text-muted-foreground flex size-7 items-center justify-center rounded-lg">
+              <Gamepad2Icon class="size-4" />
+            </span>
             游戏监控
           </CardTitle>
-          <CardDescription>{{ monitorStateText }}</CardDescription>
         </CardHeader>
-        <CardContent class="flex flex-col gap-4">
-          <div class="flex items-center gap-3">
-            <span class="relative flex size-3 shrink-0">
-              <span
-                v-if="monitor?.state === 'playing'"
-                class="bg-primary absolute inline-flex size-full animate-ping rounded-full opacity-60"
-              />
-              <span
-                class="relative inline-flex size-3 rounded-full"
-                :class="monitor?.state === 'playing'
-                  ? 'bg-primary'
-                  : monitor?.state === 'grace'
-                    ? 'bg-destructive'
-                    : 'bg-muted-foreground/40'"
-              />
-            </span>
-            <p class="text-lg font-medium">
-              {{ monitor?.state === 'playing' ? '检测到游戏进程' : monitor?.state === 'grace' ? '宽限期倒计时' : '待机' }}
-            </p>
-          </div>
-          <div v-if="monitor?.running_games?.length" class="flex flex-wrap gap-1.5">
-            <Badge v-for="name in monitor.running_games" :key="name" class="gap-1">
-              <Gamepad2Icon data-icon="inline-start" />
-              {{ name }}
-            </Badge>
-          </div>
-          <div v-else class="text-muted-foreground flex items-center gap-2 text-sm">
-            <ClockIcon class="size-4" />
-            当前没有受监控的游戏在运行
-          </div>
-          <Separator />
-          <!-- 雷神实时加速状态：客户端在加速什么 -->
-          <div class="flex flex-col gap-2">
-            <div class="text-muted-foreground flex items-center gap-2 text-xs">
-              <RadioIcon class="size-3.5" />
-              雷神客户端
+
+        <CardContent class="flex flex-1 flex-col gap-4">
+          <!-- 状态指示 -->
+          <div class="flex flex-1 flex-col items-center justify-center gap-4 py-2">
+            <div
+              class="from-muted/80 to-muted/30 ring-foreground/10 flex size-16 items-center justify-center rounded-full bg-gradient-to-b ring-1"
+            >
+              <Gamepad2Icon :class="cn('size-7', stateColor)" />
             </div>
             <div class="flex items-center gap-2">
-              <span class="relative flex size-2.5 shrink-0">
+              <span class="relative flex size-2.5">
                 <span
-                  v-if="accelState.tone === 'active'"
+                  v-if="monitor?.state === 'playing'"
                   class="bg-primary absolute inline-flex size-full animate-ping rounded-full opacity-60"
                 />
                 <span
                   class="relative inline-flex size-2.5 rounded-full"
-                  :class="accelState.tone === 'active'
+                  :class="monitor?.state === 'playing'
                     ? 'bg-primary'
-                    : accelState.tone === 'warn'
+                    : monitor?.state === 'grace'
                       ? 'bg-destructive'
                       : 'bg-muted-foreground/40'"
                 />
               </span>
-              <p class="text-sm font-medium">{{ accelState.text }}</p>
+              <p class="text-lg font-semibold tracking-tight">{{ monitorText }}</p>
             </div>
-            <div v-if="accelState.detail" class="text-muted-foreground pl-4.5 text-xs">
-              <template v-if="accelState.tone === 'active'">线路 {{ accelState.detail }}</template>
-              <template v-else>{{ accelState.detail }}</template>
-            </div>
-            <p v-if="accel?.auto_added" class="text-muted-foreground pl-4.5 text-xs">
-              「{{ accel.auto_added }}」不在列表里，已自动识别并加入监控
-            </p>
+            <Progress
+              v-if="monitor?.state === 'grace'"
+              :model-value="gracePercent"
+              class="w-32"
+            />
+          </div>
+
+          <Separator />
+
+          <!-- 雷神客户端 -->
+          <div class="flex items-center justify-between gap-3">
+            <span class="flex min-w-0 items-center gap-2 text-sm">
+              <RadioIcon class="text-muted-foreground size-4 shrink-0" />
+              <span class="truncate">{{ accelText }}</span>
+            </span>
             <Button
               v-if="accel?.client_running && leigod?.paused === true"
-              variant="outline"
+              variant="ghost"
               size="sm"
-              class="ml-4.5 self-start"
+              class="shrink-0"
               @click="doSyncClient"
             >
-              <RefreshCwIcon />
-              同步雷神界面
+              <RefreshCwIcon data-icon="inline-start" />
+              同步
             </Button>
-          </div>
-          <Separator />
-          <div class="text-muted-foreground flex items-center justify-between text-xs">
-            <span>轮询间隔 {{ monitor?.interval ?? 5 }}s</span>
-            <span>退出宽限期 {{ monitor?.grace_seconds ?? 120 }}s</span>
           </div>
         </CardContent>
       </Card>
     </div>
 
-    <!-- 事件日志 -->
-    <Card>
+    <!-- 守护日志 -->
+    <Card class="card-sheen">
       <CardHeader>
-        <CardTitle>守护日志</CardTitle>
-        <CardDescription>自动暂停 / 恢复与游戏进出的历史记录</CardDescription>
+        <CardTitle class="text-base">守护日志</CardTitle>
       </CardHeader>
       <CardContent>
-        <ScrollArea class="h-[300px] pr-3">
-          <div v-if="!store.status.events?.length" class="text-muted-foreground py-10 text-center text-sm">
-            暂无日志，开始游戏试试吧
+        <ScrollArea class="h-[264px] pr-3">
+          <div v-if="!store.status.events?.length" class="text-muted-foreground py-12 text-center text-sm">
+            暂无日志
           </div>
-          <div v-else class="flex flex-col gap-2">
+          <div v-else class="flex flex-col">
             <div
               v-for="(event, index) in store.status.events"
               :key="`${event.time}-${index}`"
-              class="border-border/60 flex items-center gap-3 rounded-lg border px-3 py-2"
+              class="hover:bg-muted/40 flex items-center gap-3 rounded-lg px-2 py-1.5"
             >
               <Badge :variant="metaOf(event).variant" class="w-16 shrink-0 justify-center">
                 {{ metaOf(event).label }}

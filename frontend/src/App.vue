@@ -26,48 +26,36 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="bg-background text-foreground flex min-h-screen flex-col">
+  <div class="bg-background text-foreground relative flex min-h-screen flex-col">
+    <!-- 静态背景光晕：纯 CSS 渐变，一次绘制，无动画与滤镜 -->
+    <div aria-hidden="true" class="app-glow pointer-events-none absolute inset-x-0 top-0 h-72" />
+
     <!-- 顶栏 -->
-    <header class="border-b bg-card/60 sticky top-0 z-10 backdrop-blur">
-      <div class="mx-auto flex w-full max-w-6xl items-center gap-3 px-6 py-3.5">
+    <header class="bg-background sticky top-0 z-10 border-b">
+      <div class="mx-auto flex w-full max-w-6xl items-center gap-3 px-6 py-3">
         <img
           src="/logo.png"
           alt="雷神守护"
           width="40"
           height="40"
-          class="size-10 shrink-0 rounded-xl"
+          class="size-9 shrink-0 rounded-lg ring-1 ring-foreground/10"
         />
-        <div class="min-w-0">
-          <div class="flex items-center gap-2">
-            <h1 class="truncate text-base font-semibold tracking-tight">
-              雷神守护
-            </h1>
-            <Badge variant="secondary" class="text-[10px]">
-              v{{ store.status?.app.version ?? '1.0.0' }}
-            </Badge>
-          </div>
-          <p class="text-muted-foreground truncate text-xs">
-            玩完游戏自动暂停雷神加速时长，不再浪费一分钟
-          </p>
-        </div>
-        <div class="ml-auto flex items-center gap-2">
-          <Badge
-            :variant="store.connected ? 'secondary' : 'destructive'"
-            class="gap-1.5"
-          >
+        <h1 class="truncate text-base font-semibold tracking-tight">雷神守护</h1>
+        <div class="ml-auto">
+          <Badge :variant="store.connected ? 'secondary' : 'destructive'" class="gap-1.5">
             <span
               class="inline-block size-1.5 rounded-full"
               :class="store.connected ? 'bg-primary' : 'bg-destructive'"
             />
-            {{ store.connected ? '守护运行中' : '连接后端中' }}
+            {{ store.connected ? '守护运行中' : '连接中' }}
           </Badge>
         </div>
       </div>
     </header>
 
     <!-- 主体 -->
-    <main class="mx-auto w-full max-w-6xl flex-1 px-6 py-5">
-      <Tabs default-value="dashboard" class="gap-5">
+    <main class="relative mx-auto w-full max-w-6xl flex-1 px-6 py-4">
+      <Tabs default-value="dashboard" class="gap-4">
         <TabsList>
           <TabsTrigger value="dashboard" class="gap-1.5">
             <ActivityIcon data-icon="inline-start" />
@@ -101,10 +89,6 @@ onMounted(() => {
         </TabsContent>
       </Tabs>
     </main>
-
-    <footer class="mx-auto w-full max-w-6xl px-6 pb-4 text-center text-xs">
-      <span class="text-muted-foreground/60">雷神守护 · 玩完就停，不浪费一分钟</span>
-    </footer>
 
     <NoticePopup />
     <ConfirmPopup />

@@ -4,7 +4,7 @@ import { CheckIcon, HardDriveIcon, PlusIcon, RefreshCwIcon } from '@lucide/vue'
 import GameIcon from '@/components/GameIcon.vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { Spinner } from '@/components/ui/spinner'
@@ -93,13 +93,10 @@ async function addAll() {
     <div class="flex items-center justify-between">
       <div>
         <h2 class="text-lg font-semibold tracking-tight">扫描磁盘游戏</h2>
-        <p class="text-muted-foreground text-sm">
-          自动识别 Steam / Epic / WeGame 游戏库与本地磁盘上安装的游戏
-        </p>
       </div>
       <div class="flex gap-2">
         <Button
-          v-if="store.scan.results.length"
+          v-if="store.scan.results?.length"
           variant="outline"
           :disabled="store.scan.running"
           @click="addAll"
@@ -114,10 +111,9 @@ async function addAll() {
       </div>
     </div>
 
-    <Card>
+    <Card class="card-sheen">
       <CardHeader>
         <CardTitle>扫描结果</CardTitle>
-        <CardDescription>{{ store.scan.phase }}</CardDescription>
       </CardHeader>
       <CardContent class="flex flex-col gap-4">
         <div v-if="store.scan.running" class="flex items-center gap-3">
