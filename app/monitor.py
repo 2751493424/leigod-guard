@@ -64,6 +64,10 @@ class Monitor(threading.Thread):
         self.state = self.IDLE
         self.running_games: list[str] = []
         self.grace_deadline: float | None = None
+        # 宽限期内出现了但没被雷神加速的游戏（只用于上报去重，不影响状态机）
+        self._grace_ignored: list[str] = []
+        # 看门狗互保：上次检查看门狗是否存活的时间戳（60 秒节流）
+        self._watch_checked_at = 0.0
         self.leigod_status = {
             "configured": False,
             "token_valid": None,  # None=未知
@@ -202,6 +206,7 @@ class Monitor(threading.Thread):
             self.state = self.IDLE
             self.running_games = []
             self.grace_deadline = None
+            self._grace_ignored = []
             self._paused_accel_game = ""
             self._blind_reported = ""
             self._auto_handled.clear()
@@ -252,7 +257,32 @@ class Monitor(threading.Thread):
                     self.leigod_status["last_error"] = f"监控线程异常：{exc}"
             self.stop_event.wait(max(1, int(self.cfg.get("interval"))))
 
+    def _ensure_watcher(self):
+        """互保：本程序在跑，看门狗就不该缺席。
+
+        看门狗负责「雷神一启动就拉起本程序」，本程序反过来保证看门狗活着。
+        任意一方被人为关掉或崩掉，另一方下一轮会把对方补回来。
+        只在开关打开时生效，60 秒节流（进程枚举本身很便宜，但没必要每 5 秒查）。
+        """
+        try:
+            if not self.cfg.get("watch_leigod"):
+                return
+            now = time.time()
+            if now - self._watch_checked_at < 60.0:
+                return
+            self._watch_checked_at = now
+            import autostart
+
+            if autostart.watch_process_running():
+                return
+            if autostart.start_watcher_now():
+                self.cfg.add_event("watcher_respawn", "看门狗不在运行，已自动补起")
+        except Exception:  # noqa: BLE001
+            # 补看门狗失败不该影响监控主流程
+            traceback.print_exc()
+
     def tick(self):
+        self._ensure_watcher()
         self._refresh_info_if_due()
         self._maybe_sync_ui()
         local = self._poll_local() or {}
@@ -300,18 +330,57 @@ class Monitor(threading.Thread):
 
         with self._lock:
             if names:
+                # 宽限期内冒出新的进程，不能一律当成「继续玩」，要分两种情况：
+                #   ① 雷神确实在加速它（或正在加速但拿不到进程名）→ 真的换游戏了，
+                #      取消暂停，切到新游戏继续检测；
+                #   ② 雷神没加速它（顺手开了单机、别的平台、压根没点加速）→
+                #      暂停意图不变，宽限期照常走完，到点依然暂停。
+                accel_covers = bool(accel_proc or accel_blind)
+
+                if self.state == self.GRACE and not accel_covers:
+                    if names != self._grace_ignored:
+                        self._grace_ignored = list(names)
+                        self.cfg.add_event(
+                            "grace_ignored",
+                            "宽限期内检测到未加速的游戏：" + "、".join(names)
+                            + "，仍按原计划暂停",
+                        )
+                    # 宽限期该到点就到点：不能因为「有进程在跑」就永远跳过暂停
+                    if self.grace_deadline is not None and now >= self.grace_deadline:
+                        self._try_pause()
+                    return
+
+                # 时长已经是暂停态，用户只是在玩没加速的游戏：保持暂停不动。
+                # 否则会先被判成 PLAYING，等他关掉游戏再排一轮宽限期、重复调暂停接口；
+                # 更糟的是 _maybe_recover 会把时长又跑起来，白白流走。
+                if (
+                    self.state == self.IDLE
+                    and self.leigod_status.get("paused") is True
+                    and not accel_covers
+                ):
+                    return
+
                 first_start = self.state != self.PLAYING
+                was_grace = self.state == self.GRACE
                 self.running_games = names
                 self.state = self.PLAYING
                 self.grace_deadline = None
                 self._paused_accel_game = ""
+                self._grace_ignored = []
                 if first_start:
-                    self.cfg.add_event("game_start", "检测到游戏运行：" + "、".join(names))
+                    if was_grace:
+                        self.cfg.add_event(
+                            "grace_cancelled",
+                            "宽限期内雷神开始加速 " + "、".join(names) + "，已取消暂停",
+                        )
+                    else:
+                        self.cfg.add_event("game_start", "检测到游戏运行：" + "、".join(names))
                 if self.cfg.get("auto_recover"):
                     self._maybe_recover()
                 return
 
             self.running_games = []
+            self._grace_ignored = []
 
             if self.state == self.PLAYING:
                 self.state = self.GRACE
@@ -699,6 +768,7 @@ class Monitor(threading.Thread):
         self.leigod_status["last_error"] = ""
         self.state = self.IDLE
         self.grace_deadline = None
+        self._grace_ignored = []
         self._no_token_reported = False
         self._info_tick = 0  # 下一轮立刻刷新剩余时长
         self.cfg.clear_pending_pause()

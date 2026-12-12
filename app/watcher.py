@@ -3,23 +3,29 @@
 
 为什么要单独一个进程：
   本工具得靠"自己已经在跑"才能监控游戏。可它没跑的时候，没人知道雷神开了。
-  所以登录时先起这个极轻的看门狗——它只做一件事：盯着 leigod.exe。
+  所以登录时先起这个极轻的看门狗——它只做一件事：盯着雷神。
 
-为什么只在"雷神刚出现"那一下拉一次：
-  如果雷神一直开着、而用户手动把守护关了，还不停拉起，用户就永远关不掉程序。
-  所以只在 leigod.exe 由无到有的上升沿动作一次；之后不管。
+为什么用「会话时间戳」而不是「从无到有」的跳变：
+  早先版本靠 rising edge（上一轮没跑、这一轮跑了）判断，实测会漏：
+  `leishensdk.exe` 这类助手进程常驻，雷神 UI 退了它还在，于是看门狗看到的
+  "在跑"状态从不断开——用户重开雷神时它认为根本没过"从无到有"，直接跳过。
+  现在改成取 `leigod.exe` 里最早的启动时间当"本次会话 id"：
+    · 雷神重启 → 时间戳变化 → 拉起（漏几次轮询、1 秒内起落都不影响）
+    · 用户手动关掉本工具、雷神没重启 → 时间戳没变 → 不拉起（否则关不掉）
+  已处理过的会话写进 data/watcher_state.json，看门狗自己重启也不会重复拉。
 
 设计取舍：
   • 轮询 2 秒 × 一次进程枚举（几毫秒），CPU 基本为 0，比 WMI 永久订阅好装好卸。
   • 用计划任务以最高权限启动（见 autostart.set_watch_enabled）：子进程继承管理员，
     主程序不用再弹 UAC，界面同步才能用。
-  • 日志很小，超过 256KB 轮转一份，不会长胖。
+  • 日志只记状态变化（会话变化 / 雷神退出 / 拉起结果），不刷屏。
 
 手动跑：.venv\\Scripts\\python.exe app\\watcher.py --once   （只检查一次）
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -28,14 +34,20 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(ROOT, "data")
 LOG_PATH = os.path.join(DATA_DIR, "watcher.log")
+STATE_PATH = os.path.join(DATA_DIR, "watcher_state.json")
 MAIN_PY = os.path.join(ROOT, "app", "main.py")
 
+# 判定"雷神在跑"用的进程名（宽口径，给 --once 之类用）
 LEIGOD_NAMES = {"leigod.exe", "leigod_launcher.exe", "leishensdk.exe"}
+# 只有它才代表"用户真的开了雷神"；leishensdk.exe 会常驻，不能用来判会话
+LEIGOD_UI = "leigod.exe"
+
 # 枚举不到雷神时多久看一次（秒）。2 秒足够快，又不至于老唤醒 CPU。
 POLL_INTERVAL = 2.0
 # 两次拉起之间至少隔这么久（秒）：防"主程序还在启动、雷神又闪一下"时重复 spawn。
-# 不用太长——真的关掉雷神再打开，用户等不了半分钟才看到守护起来。
 RESPAWN_GAP = 8.0
+# 同一会话连续失败这么多次就放弃，避免无限重试刷日志
+MAX_LAUNCH_TRIES = 3
 
 _mutex = None
 
@@ -63,6 +75,36 @@ def _pythonw() -> str:
     return exe
 
 
+def _is_admin() -> bool:
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _relaunch_as_admin() -> bool:
+    """看门狗必须跑在管理员权限下。
+
+    它拉起的主程序会继承自己的权限：看门狗是普通权限时，主程序也就点不动
+    雷神客户端（UIPI 会拦掉跨完整性级别的模拟点击），界面同步直接失效。
+    所以非管理员时静默提权重启自己；返回 True 表示已把提权实例拉起来。
+    """
+    try:
+        import ctypes
+
+        exe = _pythonw()
+        script = os.path.join(ROOT, "app", "watcher.py")
+        extra = " ".join(a for a in sys.argv[1:] if a.startswith("--"))
+        args = f'"{script}"' + (f" {extra}" if extra else "")
+        # nCmdShow=0：新实例没有窗口，避免闪一下
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args, ROOT, 0)
+        return rc > 32  # >32 表示成功发起
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _acquire() -> bool:
     """只跑一个看门狗（否则雷神一启动会被拉起两个主程序）。"""
     global _mutex
@@ -79,21 +121,46 @@ def _acquire() -> bool:
         return True
 
 
-def leigod_running() -> bool:
-    """雷神任意一个进程在不在。psutil 枚举途中遇到进程退出要能扛住。"""
+def _iter_procs():
+    """安全地遍历进程：枚举途中进程退出不要炸。"""
     import psutil
 
     try:
-        it = psutil.process_iter(["pid", "name"])
+        it = psutil.process_iter(["pid", "name", "create_time", "cmdline"])
     except Exception:  # noqa: BLE001
-        return False
+        return
     while True:
         try:
             p = next(it)
         except StopIteration:
-            break
+            return
         except Exception:  # noqa: BLE001
             continue
+        yield p
+
+
+def leigod_session() -> float | None:
+    """本次雷神运行的会话标识 = 所有 leigod.exe 里最早的启动时间。
+
+    雷神重启 → 值变化；助手进程常驻也不影响判定（只看 leigod.exe）。
+    没开雷神时返回 None。
+    """
+    earliest = None
+    for p in _iter_procs():
+        try:
+            if (p.info["name"] or "").lower() != LEIGOD_UI:
+                continue
+            t = p.info.get("create_time") or 0.0
+        except Exception:  # noqa: BLE001
+            continue
+        if t and (earliest is None or t < earliest):
+            earliest = t
+    return earliest
+
+
+def leigod_running() -> bool:
+    """雷神任意一个进程在不在（宽口径）。"""
+    for p in _iter_procs():
         try:
             if (p.info["name"] or "").lower() in LEIGOD_NAMES:
                 return True
@@ -136,20 +203,8 @@ def main_running() -> int | None:
 
 
 def _pid_by_cmdline() -> int | None:
-    import psutil
-
     root_tag = ROOT.lower()
-    try:
-        it = psutil.process_iter(["pid", "name", "cmdline"])
-    except Exception:  # noqa: BLE001
-        return None
-    while True:
-        try:
-            p = next(it)
-        except StopIteration:
-            break
-        except Exception:  # noqa: BLE001
-            continue
+    for p in _iter_procs():
         try:
             cl = p.info.get("cmdline") or []
         except Exception:  # noqa: BLE001
@@ -158,8 +213,35 @@ def _pid_by_cmdline() -> int | None:
             continue
         joined = " ".join(str(c) for c in cl).lower()
         if "main.py" in joined and root_tag in joined:
-            return int(p.info["pid"])
+            try:
+                return int(p.info["pid"])
+            except Exception:  # noqa: BLE001
+                return None
     return None
+
+
+# ---------- 状态：哪些雷神会话已经处理过 ----------
+
+def _load_state() -> dict:
+    try:
+        with open(STATE_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return d
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _save_state(state: dict) -> None:
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = STATE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.replace(tmp, STATE_PATH)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def launch(minimized: bool = True) -> bool:
@@ -190,17 +272,18 @@ def launch(minimized: bool = True) -> bool:
 
 def once() -> int:
     """单次检查（调试 / 手动补一次）。"""
-    if leigod_running():
-        pid = main_running()
-        if pid:
-            where = f"pid={pid}" if pid > 0 else "互斥体已存在"
-            _log(f"--once：雷神在跑，守护已在运行（{where}）")
-            return 0
-        ok = launch()
-        _log(f"--once：雷神在跑，已拉起守护（{'成功' if ok else '失败'}）")
-        return 0 if ok else 1
-    _log("--once：雷神没在跑，什么都不做")
-    return 0
+    sess = leigod_session()
+    if not sess:
+        _log("--once：雷神没在跑，什么都不做")
+        return 0
+    pid = main_running()
+    if pid:
+        where = f"pid={pid}" if pid > 0 else "互斥体已存在"
+        _log(f"--once：雷神在跑，守护已在运行（{where}）")
+        return 0
+    ok = launch()
+    _log(f"--once：雷神在跑，已拉起守护（{'成功' if ok else '失败'}）")
+    return 0 if ok else 1
 
 
 def watch(max_iters: int | None = None) -> int:
@@ -208,14 +291,15 @@ def watch(max_iters: int | None = None) -> int:
         _log("已有看门狗在运行，本实例退出")
         return 0
 
-    _log("看门狗已启动")
-    was = leigod_running()
-    if was and not main_running():
-        # 开机时雷神已经在跑（比如它自己就是自启的）：直接补一次
-        _log("启动时雷神已在运行，拉起守护")
-        launch()
-
+    state = _load_state()
+    handled = state.get("handled_session") or 0.0
+    gave_up = 0.0
+    tries = 0
     last_spawn = 0.0
+    was_alive = False
+
+    _log(f"看门狗已启动（上次已处理的雷神会话={handled or '无'}）")
+
     iters = 0
     while True:
         if max_iters is not None:
@@ -224,24 +308,66 @@ def watch(max_iters: int | None = None) -> int:
                 return 0
         time.sleep(POLL_INTERVAL)
         try:
-            now = leigod_running()
+            sess = leigod_session()
         except Exception as exc:  # noqa: BLE001
             _log(f"检查雷神进程出错：{exc}")
             continue
-        if now and not was:
+
+        if not sess:
+            if was_alive:
+                _log("雷神已退出，等待下次启动")
+                was_alive = False
+            continue
+
+        if not was_alive:
+            was_alive = True
+            _log("检测到雷神在运行")
+
+        # 这次会话已经处理过（拉过主程序，或主程序本来就在跑）→ 什么都不做
+        if sess == handled or sess == gave_up:
+            continue
+
+        try:
             pid = main_running()
-            if pid:
-                _log(f"雷神启动了，守护已在运行（pid={pid}），不重复拉起")
-            elif time.time() - last_spawn > RESPAWN_GAP:
-                last_spawn = time.time()
-                ok = launch()
-                _log(f"检测到雷神启动，已拉起守护（最小化，{'成功' if ok else '失败'}）")
-            else:
-                _log("雷神启动了，但刚拉起过，跳过")
-        was = now
+        except Exception:  # noqa: BLE001
+            pid = None
+        if pid:
+            handled = sess
+            _save_state({"handled_session": handled})
+            _log(f"雷神这次会话守护已在运行（pid={pid}），不重复拉起")
+            continue
+
+        if time.time() - last_spawn < RESPAWN_GAP:
+            continue
+
+        last_spawn = time.time()
+        ok = launch()
+        if ok:
+            handled = sess
+            _save_state({"handled_session": handled})
+            tries = 0
+            _log("检测到雷神启动，已拉起守护（最小化，成功）")
+        else:
+            tries += 1
+            _log(f"拉起守护失败（第 {tries}/{MAX_LAUNCH_TRIES} 次）")
+            if tries >= MAX_LAUNCH_TRIES:
+                gave_up = sess
+                _log("同一会话连续失败，先放弃；下次雷神重启再试")
 
 
 if __name__ == "__main__":
+    # 提权必须发生在拿互斥体之前：否则原进程握着锁不放，提权实例一启动
+    # 就因 ERROR_ALREADY_EXISTS 自行退出，等于什么都没做。
+    # --once 是调试模式，不提权，方便在控制台看输出。
+    if "--once" not in sys.argv and "--no-elevate" not in sys.argv and not _is_admin():
+        if _relaunch_as_admin():
+            # ShellExecuteW 在部分机器上会阻塞到子进程起好才返回，
+            # 派个看门线程兜底，保证原进程一定退干净。
+            import threading
+
+            threading.Timer(3.0, lambda: os._exit(0)).start()
+            sys.exit(0)
+
     if "--once" in sys.argv:
         sys.exit(once())
     try:

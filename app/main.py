@@ -54,6 +54,24 @@ from scanner import GameScanner, is_non_game_entry  # noqa: E402
 
 APP_NAME = "雷神守护"
 APP_VERSION = "1.0.0"
+# 开源仓库地址：设置页里展示，点击用系统默认浏览器打开
+PROJECT_URL = "https://github.com/2751493424/leigod-guard"
+
+# ---- 令牌续期 ----
+# 雷神 account_token 是登录时签发的 64 位随机串，本身不含到期时间，
+# 服务端给的有效期约 7 天（登录接口已加极验验证码，没法无人值守重新登录）。
+# 所以这里只按「签发时间」倒推：剩最后 1 天时尝试自动续一次。
+TOKEN_LIFETIME_DAYS = 7
+TOKEN_RENEW_BEFORE_DAYS = 1
+# 自动续期累计上限：从首次人工登录起 90 天，之后必须再手动登录一次，
+# 免得同一个 token 被无限续下去、被劫持的窗口太长。
+TOKEN_MAX_RENEW_DAYS = 90
+# 静默续期给隐藏窗口的最大等待时间
+SILENT_PROBE_SECONDS = 25.0
+# 两次自动续期尝试的最小间隔，失败后不至于十分钟一次地弹窗
+RENEW_RETRY_SECONDS = 6 * 3600
+# 内嵌浏览器用持久化数据目录：登录态能留下来，静默续期才有机会成功
+WEBVIEW_STORAGE = os.path.join(ROOT, "data", "webview")
 WINDOW_TITLE = f"{APP_NAME} · 自动暂停雷神加速时长"
 ICON_PATH = os.path.join(ROOT, "assets", "icon.ico")
 # 扫描结果里最多给多少条排队提取图标（其余留空，等用户添加后自然会补上）
@@ -273,6 +291,34 @@ class Api:
         self._login_window = None
         self._login_opening = False
         self._login_lock = threading.Lock()
+        # 令牌续期：_renewing 防止并发触发，_last_renew_attempt 做失败后的冷却
+        self._renewing = False
+        self._last_renew_attempt = 0.0
+        self._limit_notified_day = ""
+        self._probe_token = ""
+        # 自动续期已经弹过一次窗但没等到登录：本轮不再自动弹，避免反复打扰
+        self._renew_quiet = False
+        self._seed_token_times()
+
+    def _seed_token_times(self):
+        """老版本升级上来没有签发时间：以当前时间起算，避免刚启动就误判过期。"""
+        if not self.cfg.get("account_token"):
+            return
+        now_ms = int(time.time() * 1000)
+        changed = False
+        if not int(self.cfg.get("token_issued_at") or 0):
+            self.cfg.data["token_issued_at"] = now_ms
+            changed = True
+        if not int(self.cfg.get("token_cycle_started_at") or 0):
+            self.cfg.data["token_cycle_started_at"] = now_ms
+            changed = True
+        if changed:
+            self.cfg.save()
+            # 说明一下：历史令牌查不到签发时间，只能从这次启动开始倒推
+            self.cfg.add_event(
+                "token",
+                "已开始计算令牌剩余有效期（旧版本未记录签发时间，从本次启动算起）",
+            )
 
     def attach_window(self, window: webview.Window):
         self.window = window
@@ -287,6 +333,8 @@ class Api:
             "games_count": len(games),
             "enabled_count": sum(1 for g in games if g.get("enabled", True)),
             "token_configured": bool(self.cfg.get("account_token")),
+            # 令牌剩余天数 / 续期状态：设置页显示，仪表盘也能用
+            "token": self.token_status(),
             "events": self.cfg.recent_events(40),
             # 关机/睡眠保护是否真的挂上了（挂不上就只剩状态机这一层保险）
             "shutdown_guard": shutdown_hook.is_ready(),
@@ -321,6 +369,10 @@ class Api:
             "watch_leigod_mode": autostart.watch_mode(),
             "watcher_running": autostart.watch_process_running() is not None,
             "elevated": client_ui.is_admin(),
+            # 设置页展示的开源仓库地址，前端不再硬编码
+            "project_url": PROJECT_URL,
+            # 令牌到期前自动续期
+            "token_renew_enabled": bool(self.cfg.get("token_renew_enabled")),
         }
 
     def set_autostart(self, enabled: bool) -> dict:
@@ -347,6 +399,12 @@ class Api:
         ok = autostart.set_watch_enabled(bool(enabled))
         if not ok:
             raise ValueError("注册看门狗失败，可能被安全软件拦住了")
+        # 必须同步落盘：monitor 的互保逻辑读的就是这个字段，
+        # 只删任务不改配置的话，关掉开关后 60 秒内又会被补回来。
+        try:
+            self.cfg.set("watch_leigod", bool(enabled))
+        except Exception:  # noqa: BLE001
+            pass
         self.cfg.add_event(
             "autostart",
             "已开启「雷神启动时自动运行本工具」"
@@ -535,7 +593,12 @@ class Api:
             raise ValueError("令牌不能为空")
         self.client.set_token(token)
         info = self.client.user_info()  # 校验
-        self.cfg.set("account_token", token)
+        now_ms = int(time.time() * 1000)
+        self.cfg.data["account_token"] = token
+        # 手动粘贴＝新的一次人工登录：签发时间与 90 天计数都从头算
+        self.cfg.data["token_issued_at"] = now_ms
+        self.cfg.data["token_cycle_started_at"] = now_ms
+        self.cfg.save()
         formatted = leigod_mod.format_info(info)
         with self.monitor._lock:
             self.monitor.leigod_status.update({
@@ -549,8 +612,12 @@ class Api:
         self.cfg.add_event("token", "账号令牌已更新")
         return {"ok": True, "username": formatted["username"]}
 
-    def open_login(self) -> dict:
-        """打开内嵌浏览器登录雷神官网，自动抓取 account_token。"""
+    def open_login(self, reason: str = "manual") -> dict:
+        """打开内嵌浏览器登录雷神官网，自动抓取 account_token。
+
+        reason=renew 时是到期前的续期流程：标题会提示原因，且拿到的令牌
+        不会重置 90 天累计。
+        """
         with self._login_lock:
             if self._login_window is not None and self._login_window in (webview.windows or []):
                 return {"ok": True, "msg": "登录窗口已打开"}
@@ -558,14 +625,19 @@ class Api:
                 return {"ok": True, "msg": "登录窗口正在打开"}
             self._login_opening = True
         # 稍等片刻再建窗口：WebView2 在 COM 输入同步调用中创建会抛 0x8001010d
-        threading.Thread(target=self._open_login_window, daemon=True).start()
+        threading.Thread(target=self._open_login_window, args=(reason,), daemon=True).start()
         return {"ok": True, "msg": "正在打开登录窗口"}
 
-    def _open_login_window(self):
+    def _open_login_window(self, reason: str = "manual"):
         time.sleep(0.5)
+        title = (
+            "令牌即将到期 - 登录一次即可自动续期"
+            if reason == "renew"
+            else "登录雷神账号 - 登录成功后会自动关闭"
+        )
         try:
             login_window = webview.create_window(
-                "登录雷神账号 - 登录成功后会自动关闭",
+                title,
                 "https://www.leigod.com/",
                 width=1120,
                 height=780,
@@ -578,7 +650,7 @@ class Api:
             with self._login_lock:
                 self._login_opening = False
             return
-        self._poll_login_token(login_window)
+        self._poll_login_token(login_window, reason)
 
     def close_login(self) -> dict:
         """关闭登录窗口（用户放弃登录时用）。"""
@@ -593,7 +665,202 @@ class Api:
             pass
         return {"ok": True, "msg": "已关闭登录窗口"}
 
-    def _poll_login_token(self, login_window):
+    def open_url(self, url: str = "") -> dict:
+        """用系统默认浏览器打开链接（内嵌窗口里点外链会被 WebView2 拦掉，所以交给后端）。"""
+        target = (url or "").strip() or PROJECT_URL
+        # 只放行本项目仓库，避免接口被别处调用时当成任意链接跳板
+        if not target.startswith(PROJECT_URL):
+            raise ValueError("只支持打开本项目的开源仓库地址")
+        try:
+            os.startfile(target)  # type: ignore[attr-defined]  # noqa: S606 - Windows 默认浏览器
+        except AttributeError:  # 非 Windows 兜底
+            import webbrowser
+
+            webbrowser.open(target)
+        return {"ok": True, "url": target}
+
+    # ---------- 令牌续期 ----------
+    def token_status(self) -> dict:
+        """令牌剩余时间：token 本身不含到期时间，只能按签发时间倒推 7 天。"""
+        now_ms = int(time.time() * 1000)
+        issued = int(self.cfg.get("token_issued_at") or 0)
+        cycle = int(self.cfg.get("token_cycle_started_at") or 0)
+        configured = bool(self.cfg.get("account_token"))
+        age_days = (now_ms - issued) / 86400000.0 if issued else 0.0
+        remain_days = max(0.0, TOKEN_LIFETIME_DAYS - age_days) if issued else 0.0
+        cycle_days = (now_ms - cycle) / 86400000.0 if cycle else 0.0
+        limit_reached = bool(cycle and cycle_days >= TOKEN_MAX_RENEW_DAYS)
+        return {
+            "configured": configured,
+            "issued_at": issued,
+            "age_days": round(age_days, 2),
+            "remain_days": round(remain_days, 2),
+            "remain_hours": int(remain_days * 24),
+            "expiring": bool(configured and issued and remain_days <= TOKEN_RENEW_BEFORE_DAYS),
+            "expired": bool(configured and issued and remain_days <= 0),
+            "renew_enabled": bool(self.cfg.get("token_renew_enabled")),
+            "cycle_days": round(cycle_days, 1),
+            "max_days": TOKEN_MAX_RENEW_DAYS,
+            "limit_reached": limit_reached,
+            "renewing": self._renewing,
+            "needs_manual": bool(self._renew_quiet),
+            "lifetime_days": TOKEN_LIFETIME_DAYS,
+        }
+
+    def set_token_renew(self, enabled: bool) -> dict:
+        self.cfg.set("token_renew_enabled", bool(enabled))
+        return {"ok": True, "enabled": bool(enabled)}
+
+    def renew_token(self, auto: bool = False) -> dict:
+        """续期一次：先静默试，拿不到再弹登录窗。"""
+        st = self.token_status()
+        if not st["configured"]:
+            raise ValueError("还没有配置账号令牌，请先登录一次")
+        if st["limit_reached"]:
+            raise ValueError(f"自动续期已累计 {TOKEN_MAX_RENEW_DAYS} 天，请手动登录一次")
+        if self._renewing:
+            return {"ok": True, "msg": "正在续期中"}
+        if auto and self._renew_quiet:
+            # 自动流程本轮已弹过窗，等用户自己点「续期令牌」
+            return {"ok": True, "msg": "已提示过，等待手动登录"}
+        if auto and (time.time() - self._last_renew_attempt) < RENEW_RETRY_SECONDS:
+            return {"ok": True, "msg": "刚试过，稍后再试"}
+        if not auto:
+            self._renew_quiet = False  # 用户主动点了：重新允许自动弹窗
+        self._last_renew_attempt = time.time()
+        self._renewing = True
+        threading.Thread(target=self._renew_worker, args=(auto,), daemon=True).start()
+        return {"ok": True, "msg": "正在尝试续期"}
+
+    def _renew_worker(self, auto: bool):
+        try:
+            token = self._silent_probe()
+            if token:
+                self._renew_quiet = False
+                self._store_renewed(token)
+                return
+            if auto:
+                # 每个进程周期只自动弹一次窗，关掉了就别再每 6 小时打扰一次
+                self._renew_quiet = True
+                self.cfg.add_event(
+                    "token",
+                    "令牌即将到期：后台静默续期没成功，已打开登录窗口，登录一次即可自动续期",
+                )
+            self.open_login(reason="renew")
+        except Exception as exc:  # noqa: BLE001
+            self.cfg.add_event("token", f"自动续期失败：{type(exc).__name__}: {exc}")
+        finally:
+            self._renewing = False
+
+    def _silent_probe(self) -> str:
+        """隐藏窗口打开官网，尝试拿到与当前不同的可用令牌。
+
+        登录接口有验证码，这条路能不能成完全取决于浏览器登录态还在不在：
+        成则用户无感，败则由调用方退回弹窗。返回空串表示失败。
+        """
+        try:
+            probe = webview.create_window(
+                "令牌续期检查",
+                "https://www.leigod.com/",
+                width=900,
+                height=700,
+                hidden=True,
+                background_color="#ffffff",
+            )
+        except Exception:  # noqa: BLE001
+            return ""
+        if probe is None:
+            return ""
+        try:
+            old = self.cfg.get("account_token") or ""
+            # 第一轮：正常加载，看前端会不会自己换出新令牌
+            if self._probe_until(probe, old, seconds=12.0):
+                return self._probe_token
+            # 第二轮：把本地旧令牌清掉再重载，给「凭登录态重新签发」一次机会。
+            # 失败也无副作用：登录窗口本来就要重新登录。
+            try:
+                probe.evaluate_js(
+                    "try{localStorage.removeItem('account_token')}catch(e){};location.reload()"
+                )
+            except Exception:  # noqa: BLE001
+                return ""
+            if self._probe_until(probe, old, seconds=13.0):
+                return self._probe_token
+            return ""
+        finally:
+            try:
+                probe.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _probe_until(self, probe, old: str, seconds: float) -> bool:
+        """在给定时间内轮询隐藏窗口；拿到可用新令牌就记下来并返回 True。"""
+        self._probe_token = ""
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if probe not in (webview.windows or []):
+                return False
+            try:
+                token = probe.evaluate_js(LOGIN_POLL_JS)
+            except Exception:  # noqa: BLE001
+                token = None
+            if isinstance(token, str) and len(token) > 16 and token != old:
+                # 只认「换了新值且接口能调通」的令牌，避免读到旧缓存
+                try:
+                    leigod_mod.LeigodClient(token).user_info(timeout=8)
+                except Exception:  # noqa: BLE001
+                    time.sleep(2)
+                    continue
+                self._probe_token = token
+                return True
+            time.sleep(2)
+        return False
+
+    def _store_renewed(self, token: str):
+        self.client.set_token(token)
+        self.cfg.data["account_token"] = token
+        # 签发时间更新，有效期重新计 7 天；90 天累计不动
+        self.cfg.data["token_issued_at"] = int(time.time() * 1000)
+        self.cfg.save()
+        with self.monitor._lock:
+            self.monitor.leigod_status.update({
+                "configured": True,
+                "token_valid": True,
+                "paused": self.monitor.leigod_status.get("paused"),
+                "last_error": "",
+            })
+        self.cfg.add_event("token", f"已自动续期账号令牌（静默完成，有效期重新计 {TOKEN_LIFETIME_DAYS} 天）")
+        self._notify_frontend("leigod-token-updated")
+
+    def token_watch_loop(self):
+        """后台看护：剩最后 1 天自动续；到 3 个月上限时提醒一次。"""
+        time.sleep(45)  # 让启动阶段先忙完
+        while True:
+            try:
+                self._token_watch_tick()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(600)
+
+    def _token_watch_tick(self):
+        st = self.token_status()
+        if not st["configured"]:
+            return
+        if st["limit_reached"]:
+            day = time.strftime("%Y-%m-%d")
+            if self._limit_notified_day != day:
+                self._limit_notified_day = day
+                self.cfg.add_event(
+                    "token",
+                    f"自动续期已累计 {TOKEN_MAX_RENEW_DAYS} 天，请手动登录一次以重新起算（避免同一个令牌长期有效被劫持）",
+                )
+            return
+        if not (st["expiring"] and st["renew_enabled"]):
+            return
+        if time.time() - self._last_renew_attempt >= RENEW_RETRY_SECONDS:
+            self.renew_token(auto=True)
+
+    def _poll_login_token(self, login_window, reason: str = "manual"):
         for _ in range(900):  # 最多等 30 分钟
             if login_window not in (webview.windows or []):
                 with self._login_lock:
@@ -607,9 +874,17 @@ class Api:
             if token and isinstance(token, str) and len(token) > 16:
                 old = self.cfg.get("account_token")
                 if old != token:
+                    now_ms = int(time.time() * 1000)
                     self.client.set_token(token)
-                    self.cfg.set("account_token", token)
-                    self.cfg.add_event("token", "通过登录窗口获取到新的账号令牌")
+                    # 顺便记签发时间：有效期按这个倒推，续期判断全靠它
+                    self.cfg.data["account_token"] = token
+                    self.cfg.data["token_issued_at"] = now_ms
+                    if reason != "renew":
+                        # 人工登录会重置 90 天计数，自动续期不会
+                        self.cfg.data["token_cycle_started_at"] = now_ms
+                    self.cfg.save()
+                    detail = "已自动续期账号令牌" if reason == "renew" else "通过登录窗口获取到新的账号令牌"
+                    self.cfg.add_event("token", detail)
                 else:
                     self.cfg.add_event("token", "登录窗口检测到令牌（未变化）")
                 with self.monitor._lock:
@@ -963,6 +1238,9 @@ def main():
     except Exception:  # noqa: BLE001
         pass
 
+    # 令牌看护：account_token 约 7 天过期，到期前自动续一次（静默优先、失败弹窗）
+    threading.Thread(target=api.token_watch_loop, daemon=True).start()
+
     # 关机/注销/睡眠前抢着暂停：系统会在杀进程前先发 WM_QUERYENDSESSION，
     # 我们借这几秒钟把暂停接口打出去（状态机来不及，进程一死就全完了）。
     shutdown_watch = shutdown_hook.ShutdownHook(
@@ -1003,7 +1281,18 @@ def main():
             except Exception:  # noqa: BLE001
                 time.sleep(0.3)
 
-    webview.start(icon=_window_icon(), func=_after_start)
+    # private_mode=False + 固定 storage_path：把内嵌浏览器的登录态留在本机，
+    # 到期续期时才有机会免验证码拿到新令牌（之前是临时会话，每次都得重新登录）。
+    try:
+        os.makedirs(WEBVIEW_STORAGE, exist_ok=True)
+    except OSError:
+        pass
+    webview.start(
+        icon=_window_icon(),
+        func=_after_start,
+        private_mode=False,
+        storage_path=WEBVIEW_STORAGE,
+    )
     monitor.stop()
     shutdown_watch.stop()
     cfg.end_session()  # 正常退出：清掉 session 标记，下次启动才不会误判

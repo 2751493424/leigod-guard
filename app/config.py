@@ -30,6 +30,14 @@ DEFAULTS = {
     "auto_recover": True,  # 游戏启动时若已暂停则自动恢复
     "auto_refresh_client": True,  # 暂停后自动让雷神客户端界面显示「已暂停」
     "pause_via_client": True,  # 优先点客户端界面上的「停止加速」，不行才调接口
+    # 看门狗开关必须在这里登记：_load() 只认 DEFAULTS 里存在的 key，
+    # 漏了会导致开关状态每次重启都丢失（界面显示关闭，但计划任务还在）。
+    "watch_leigod": False,  # 雷神一启动就自动运行本工具
+    # 令牌续期：account_token 约 7 天过期，到期前自动尝试续一次。
+    # 时间戳一律用毫秒，0 表示「还没记录」，首次运行会以当前时间补齐。
+    "token_renew_enabled": True,  # 到期前自动续期
+    "token_issued_at": 0,  # 当前令牌的签发时间
+    "token_cycle_started_at": 0,  # 本轮自动续期的起点（首次人工登录时间）
 }
 
 
@@ -230,6 +238,12 @@ class Config:
                 self.data["games"] = []
             if scope == "all":
                 self.data["account_token"] = ""
+                # 看门狗开关也要回到默认：main 里已经把计划任务删掉了，
+                # 配置若还留着 True，monitor 的互保逻辑会马上把看门狗补回来。
+                self.data["watch_leigod"] = False
+                # 令牌续期的时间基准一起清掉，下次登录重新起算 90 天
+                self.data["token_issued_at"] = 0
+                self.data["token_cycle_started_at"] = 0
                 # 上次选过的目录、磁盘游戏缓存之类也一并清掉，回到首次运行的样子
                 self.data.pop("last_exe_dir", None)
             self.save()
