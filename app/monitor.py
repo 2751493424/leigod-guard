@@ -21,20 +21,57 @@ def _norm_dir(path: str) -> str:
     return os.path.normcase(os.path.normpath(path or "")) if path else ""
 
 
-def _process_matches(procs: dict[str, str], exes) -> bool:
+# 这些进程名太通用，几乎每个软件都可能有一个。
+# 光按名字相等就认，会把「别的程序的 ffmpeg.exe」「WeGame 的 launcher.exe」算成游戏在跑；
+# 再叠加下面的前缀匹配，`ffmpeg.exe` 甚至会命中 `ffmpeg_x64.exe`、`ffmpeg-n7.1.exe`。
+# 后果非常隐蔽：右侧一直显示「游戏运行中」，状态机永远进不了宽限期 → 时长一直不停。
+_GENERIC_STEMS = frozenset({
+    "launcher", "ffmpeg", "ffprobe", "update", "updater", "client", "server",
+    "game", "games", "setup", "install", "installer", "helper", "proxy",
+    "service", "start", "startup", "main", "play", "run", "tool", "tools",
+    "test", "crash", "report", "unins", "engine", "editor", "config",
+    "bootstrap", "patch", "checker", "shipping", "bin", "app",
+})
+
+
+def _is_generic(stem: str) -> bool:
+    return stem in _GENERIC_STEMS
+
+
+def _under_dir(exe_path: str, install_dir: str) -> bool:
+    """进程可执行文件是否落在游戏安装目录里。"""
+    if not exe_path or not install_dir:
+        return False
+    prefix = install_dir.rstrip("\\") + "\\"
+    return os.path.normcase(os.path.normpath(exe_path)).startswith(prefix)
+
+
+def _process_matches(procs: dict[str, str], exes, install_dir: str = "") -> bool:
     """进程名是否命中候选列表。
 
     先精确比，再退一步比「主名」：雷神日志里常写 `TslGame.exe`，
     实际跑的可能是 `TslGame-Win64-Shipping.exe`，只做相等会漏判。
     主名至少 6 个字符才允许前缀匹配，避免 `game.exe` 这种误伤。
+
+    通用名（launcher / ffmpeg / update …）例外：只有它确实在游戏安装目录下才算。
+    否则只要机器上任何程序跑了个叫 launch 的进程，这个游戏就被判成「在玩」，
+    而「在玩」会让状态机一直停在 PLAYING，永远不会自动暂停——这个 bug 极难自查。
     """
     names = [str(e).lower() for e in (exes or []) if e]
     for name in names:
-        if name in procs:
-            return True
         stem = name[:-4] if name.endswith(".exe") else name
-        if len(stem) >= 6 and any(p.startswith(stem) for p in procs):
-            return True
+        generic = _is_generic(stem)
+        if name in procs:
+            if not generic or _under_dir(procs[name], install_dir):
+                return True
+        if len(stem) >= 6 and not generic:
+            for proc_name, proc_path in procs.items():
+                if not proc_name.startswith(stem):
+                    continue
+                # 前缀命中同样要求「不是别处的同名壳」：能给路径就校验路径
+                if install_dir and proc_path and not _under_dir(proc_path, install_dir):
+                    continue
+                return True
     return False
 
 
@@ -337,7 +374,36 @@ class Monitor(threading.Thread):
                 #      暂停意图不变，宽限期照常走完，到点依然暂停。
                 accel_covers = bool(accel_proc or accel_blind)
 
-                if self.state == self.GRACE and not accel_covers:
+                # 只要「有游戏在跑」但雷神没在加速它，时长就该停，不能一直当 PLAYING。
+                #   ① 宽限期内开了别的游戏（雷神没加速）→ 暂停意图不变，到点照常暂停；
+                #   ② 更隐蔽的一种：雷神还在给一个「早就退了」的游戏计时，
+                #      此时屏幕前在跑的是另一个没加速的游戏。旧逻辑看到有进程就判 PLAYING，
+                #      于是永远进不了宽限期——表现就是「等了半天时长一秒没停，白烧」。
+                # 两种都走宽限期：期间用户在雷神里点了加速 → 下一轮 accel_covers 为真，
+                # 自动取消暂停（grace_cancelled），所以不会误停正在玩的游戏。
+                pause_later = not accel_covers and (
+                    self.state == self.GRACE
+                    or (accel_on and self.leigod_status.get("paused") is not True)
+                )
+                if pause_later:
+                    self.running_games = names
+                    if self.state != self.GRACE:
+                        self.state = self.GRACE
+                        self.grace_deadline = now + max(0, int(self.cfg.get("grace_seconds")))
+                        self._grace_ignored = list(names)
+                        if accel_on:
+                            self.cfg.add_event(
+                                "accel_stale",
+                                f"雷神还在加速「{accel_game}」，但该游戏没在运行；"
+                                f"现在跑的是 " + "、".join(names) + "，宽限期后暂停",
+                            )
+                        else:
+                            self.cfg.add_event(
+                                "grace_ignored",
+                                "宽限期内检测到未加速的游戏：" + "、".join(names)
+                                + "，仍按原计划暂停",
+                            )
+                        return
                     if names != self._grace_ignored:
                         self._grace_ignored = list(names)
                         self.cfg.add_event(
@@ -485,17 +551,16 @@ class Monitor(threading.Thread):
                 return
 
         if not exes and not install_dir:
-            # 刚点「启动加速」时客户端往往只报了「正在加速」，进程名和 launch_path
-            # 还没写进日志（CS2 就是先报加速、6 秒后才出现 launch-local-game）。
-            # 这个瞬间别急着记「已处理」，否则再也不会重试、还要误报一次「请手动添加」。
+            # 客户端只报了「正在加速」，既没进程名也没 launch_path。
+            # 这种时候**什么都做不了**：没线索就没法加进列表。
+            # 旧版约 30 秒后弹一条「没能识别到安装目录，请手动添加」——但常见情况是
+            # 这个游戏其实早就在列表里（雷神叫「绝地求生」，列表里叫「PUBG: BATTLEGROUNDS」），
+            # 于是每次开加速都刷一条红色「识别失败」，纯属误报。
+            # 真正在玩这件事由 accel_blind 兜住（不会漏暂停），所以这里安静跳过。
             misses = self._auto_misses.get(name, 0) + 1
             self._auto_misses[name] = misses
-            if misses >= 6:  # 约 30 秒都没拿到线索，才提示用户
+            if misses >= 6:
                 self._mark_auto_done(name)
-                self.cfg.add_event(
-                    "auto_add_fail",
-                    f"雷神正在加速「{name}」，但没能识别到它的安装目录，请手动添加",
-                )
             return
         self._mark_auto_done(name)
 
@@ -536,7 +601,7 @@ class Monitor(threading.Thread):
                 continue
             exes = {str(e).lower() for e in (game.get("exes") or []) if e}
             install_dir = _norm_dir(game.get("install_dir") or "")
-            hit = _process_matches(procs, exes)
+            hit = _process_matches(procs, exes, install_dir)
             if not hit and install_dir:
                 prefix = install_dir.rstrip("\\") + "\\"
                 for exe_name, exe_path in procs.items():

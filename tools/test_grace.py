@@ -95,7 +95,7 @@ def t1_grace_ignores_unaccelerated():
     check("没有调暂停", m.calls["pause"] == 0, m.calls)
     check("没有调恢复", m.calls["recover"] == 0, m.calls)
     check("记了 grace_ignored 事件", "grace_ignored" in m.cfg.kinds(), m.cfg.kinds())
-    check("running_games 没被写成 CS2", m.running_games == [], m.running_games)
+    check("running_games 如实显示在跑的 CS2", m.running_games == ["CS2"], m.running_games)
 
 
 def t2_grace_ignored_dedup():
@@ -184,13 +184,46 @@ def t10_exit_still_enters_grace():
     check("记了 game_exit", "game_exit" in m.cfg.kinds(), m.cfg.kinds())
 
 
+def t11_stale_accel_no_longer_sticks_in_playing():
+    print("[11] 雷神还在加速一个已退出的游戏 + 在玩未加速的游戏 -> 转入宽限期")
+    # 用户现场：左侧显示「无畏契约 / CS2 运行中」，右侧一直「游戏运行中」，
+    # 而雷神实际在加速的是早就退掉的绝地求生 —— 旧逻辑卡在 PLAYING，永远不暂停。
+    m = make("playing", None, paused=False,
+             procs={"cs2.exe": ""}, local=accel("绝地求生", ["tslgame.exe"]))
+    m.tick()
+    check("不再卡在 playing", m.state == "grace", m.state)
+    check("宽限期已排上", m.grace_deadline is not None)
+    check("没有立刻暂停", m.calls["pause"] == 0, m.calls)
+    check("记了 accel_stale", "accel_stale" in m.cfg.kinds(), m.cfg.kinds())
+    check("如实显示在跑的游戏", m.running_games == ["CS2"], m.running_games)
+
+
+def t12_stale_accel_pauses_after_grace():
+    print("[12] 上述情形宽限期一到 -> 照常暂停")
+    m = make("grace", time.time() - 1, paused=False,
+             procs={"cs2.exe": ""}, local=accel("绝地求生", ["tslgame.exe"]))
+    m.tick()
+    check("调了一次暂停", m.calls["pause"] == 1, m.calls)
+
+
+def t13_stale_accel_cancelled_when_accelerated():
+    print("[13] 上述情形在宽限期内把当前游戏加入雷神加速 -> 取消暂停")
+    m = make("grace", time.time() + 60, paused=False,
+             procs={"cs2.exe": ""}, local=accel("CS2", ["cs2.exe"]))
+    m.tick()
+    check("切回 playing", m.state == "playing", m.state)
+    check("没有暂停", m.calls["pause"] == 0, m.calls)
+    check("记了 grace_cancelled", "grace_cancelled" in m.cfg.kinds(), m.cfg.kinds())
+
+
 def main():
     for fn in (t1_grace_ignores_unaccelerated, t2_grace_ignored_dedup,
                t3_grace_deadline_still_fires, t4_accelerated_new_game_cancels_grace,
                t5_paused_playing_unaccelerated_stays_paused,
                t6_paused_playing_accelerated_recovers, t7_no_accel_keeps_grace,
                t8_normal_start_regression, t9_blind_accel_counts_as_playing,
-               t10_exit_still_enters_grace):
+               t10_exit_still_enters_grace, t11_stale_accel_no_longer_sticks_in_playing,
+               t12_stale_accel_pauses_after_grace, t13_stale_accel_cancelled_when_accelerated):
         fn()
     print()
     print(f"{'ALL PASS' if FAIL == 0 else f'{FAIL} FAILED'}  ({OK} ok / {FAIL} fail)")
