@@ -68,7 +68,7 @@ from monitor import Monitor  # noqa: E402
 from scanner import GameScanner, is_non_game_entry  # noqa: E402
 
 APP_NAME = "雷神守护"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 # 开源仓库地址：设置页里展示，点击用系统默认浏览器打开
 PROJECT_URL = "https://github.com/2751493424/leigod-guard"
 
