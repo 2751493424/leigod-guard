@@ -108,6 +108,8 @@ const typeMeta: Record<string, { label: string; variant: 'default' | 'secondary'
   grace_cancelled: { label: '宽限期取消', variant: 'default' },
   accel_stale: { label: '加速空转', variant: 'secondary' },
   accel_blind: { label: '状态提示', variant: 'outline' },
+  accel_linked: { label: '游戏对应', variant: 'outline' },
+  blind_timeout: { label: '线索超时', variant: 'secondary' },
   pause_shutdown: { label: '关机暂停', variant: 'default' },
   startup_pause: { label: '开机补暂停', variant: 'default' },
   autostart: { label: '开机自启', variant: 'outline' },

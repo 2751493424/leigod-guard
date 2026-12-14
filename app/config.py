@@ -42,6 +42,10 @@ DEFAULTS = {
     "token_renew_enabled": True,  # 到期前自动续期
     "token_issued_at": 0,  # 当前令牌的签发时间
     "token_cycle_started_at": 0,  # 本轮自动续期的起点（首次人工登录时间）
+    # 雷神只报了「在加速谁」、没给进程名时，最多还能「当成在玩」多久（分钟）。
+    # 超过这个时长仍拿不到任何进程线索，就按「游戏已退出」处理，走宽限期暂停——
+    # 否则遇到客户端不给进程名的游戏，游戏退了时长也会一直烧下去。
+    "blind_keep_minutes": 30,
 }
 
 
@@ -224,6 +228,52 @@ class Config:
                     self.save()
                     return True
             return False
+
+    # ---- 雷神侧「加速目标」与监控游戏的对应关系 ----
+    # 雷神客户端有时只写 start-acc（游戏名 + game_id），不写进程名；同一个游戏在两边
+    # 名字还常常不一样（雷神叫「绝地求生」，Steam 里叫「PUBG: BATTLEGROUNDS」）。
+    # 记住这层对应关系后，下次它又不给进程名时，也能拿列表里那个游戏的 exe 去验证
+    # 「游戏还在不在跑」——不然永远停在「在玩」，游戏退了也不会暂停。
+    def find_by_accel(self, accel_name: str = "", accel_id: str = "") -> dict | None:
+        name = (accel_name or "").strip().lower()
+        aid = str(accel_id or "").strip()
+        with self._lock:
+            if aid:
+                for game in self.data["games"]:
+                    if aid in {str(x) for x in (game.get("accel_ids") or [])}:
+                        return game
+            if name:
+                for game in self.data["games"]:
+                    names = {str(x).strip().lower() for x in (game.get("accel_names") or [])}
+                    if name in names:
+                        return game
+        return None
+
+    def link_accel(self, game_id: str, accel_id: str = "", accel_name: str = "") -> dict | None:
+        """把雷神里的加速目标记到某个监控游戏名下（幂等）。"""
+        aid = str(accel_id or "").strip()
+        name = (accel_name or "").strip()
+        if not aid and not name:
+            return None
+        with self._lock:
+            for game in self.data["games"]:
+                if game.get("id") != game_id:
+                    continue
+                ids = [str(x) for x in (game.get("accel_ids") or [])]
+                names = [str(x) for x in (game.get("accel_names") or [])]
+                changed = False
+                if aid and aid not in ids:
+                    ids.append(aid)
+                    changed = True
+                if name and name.lower() not in {n.lower() for n in names}:
+                    names.append(name)
+                    changed = True
+                if changed:
+                    game["accel_ids"] = ids
+                    game["accel_names"] = names
+                    self.save()
+                return game
+        return None
 
     # ---- 重置 ----
     # 三个层级：settings=只把参数恢复默认；games=再清空游戏；all=连账号与记录一起清掉

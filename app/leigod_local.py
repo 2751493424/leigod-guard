@@ -33,6 +33,12 @@ _START_ACC = "ipc handle start-acc"
 _STOP_ACC = "ipc handle stop-acc"
 _STATUS_CHANGE = "accelerating-status-change"
 _LAUNCH_GAME = "ipc handle launch-local-game"
+# 客户端开始加速时会发一条 sdk-signal，带各平台的启动地址（Steam/Epic/WeGame）。
+# 这条线索很值钱：客户端「自己识别到游戏」时只写 start-acc（游戏名 + game_id），
+# **不带 game_process**；没有进程名就没法判断游戏退没退。有了启动地址就能反查
+# 安装目录，用「目录里的进程」代替进程名做验证——这是「游戏退了不暂停」的根治点。
+_SDK_SIGNAL = "sdk-signal"
+_SDK_LAUNCH_KEYS = ("steam", "epic", "wegame", "tencent", "xbox", "ea", "ubisoft", "battle")
 
 _ENGINE_DIRS = {
     "bin", "bin32", "bin64", "win64", "win32", "binaries", "x64", "x86",
@@ -101,6 +107,22 @@ def _first_dict(value):
     return value if isinstance(value, dict) else None
 
 
+def _launch_from_signal(payload: dict) -> str:
+    """从 sdk-signal 里挑出「怎么启动这个游戏」的地址。
+
+    形如 `{"Steam":"steam://rungameid/578080","Epic":"com.epicgames..."}`，
+    还带一串 alias 别名（"绝地求生 吃鸡 PUBG ..."），别名不参与挑地址。
+    """
+    for key in _SDK_LAUNCH_KEYS:
+        for k, v in payload.items():
+            if str(k).strip().lower() == key and isinstance(v, str) and v.strip():
+                return v.strip()
+    for v in payload.values():
+        if isinstance(v, str) and ("://" in v or v.strip().lower().endswith(".exe")):
+            return v.strip()
+    return ""
+
+
 def guess_install_dir(exe_path: str) -> str:
     """从 exe 全路径猜测游戏安装目录（用于「自动加入我的游戏」）。"""
     if not exe_path:
@@ -161,6 +183,8 @@ class LeigodLocalWatcher:
         self._last_scan = 0.0
         self._game_procs: dict[str, list[str]] = {}
         self._launch_paths: dict[str, str] = {}
+        self._sdk_launch: dict[str, str] = {}
+        self._orphan_launch = ""
         self._notified_game = ""
         self.state = {
             "client_running": False,
@@ -178,7 +202,10 @@ class LeigodLocalWatcher:
         with self._lock:
             snap = dict(self.state)
         snap["game_processes"] = list(self._game_procs.get(snap["game_id"], []))
-        snap["launch_path"] = self._launch_paths.get(snap["game_id"], "")
+        snap["launch_path"] = (
+            self._launch_paths.get(snap["game_id"], "")
+            or self._sdk_launch.get(snap["game_id"], "")
+        )
         return snap
 
     def take_new_game(self) -> str:
@@ -273,6 +300,7 @@ class LeigodLocalWatcher:
             and _START_ACC not in line
             and _STOP_ACC not in line
             and _LAUNCH_GAME not in line
+            and _SDK_SIGNAL not in line
         ):
             return
         if not _TS.match(line.strip()):
@@ -289,6 +317,7 @@ class LeigodLocalWatcher:
             with self._lock:
                 if game_id:
                     self.state["game_id"] = game_id
+                    self._apply_orphan_launch(game_id)
                 if game_name:
                     self.state["game_name"] = game_name
                 self.state["status"] = status
@@ -307,12 +336,14 @@ class LeigodLocalWatcher:
             if not payload:
                 return
             with self._lock:
-                self.state["game_id"] = str(payload.get("game_id") or self.state["game_id"])
+                new_id = str(payload.get("game_id") or self.state["game_id"])
+                self.state["game_id"] = new_id
                 self.state["game_name"] = str(payload.get("game_name") or self.state["game_name"])
                 self.state["line_name"] = str(payload.get("show_name") or "")
                 self.state["status"] = "starting"
                 self.state["accelerating"] = True
                 self.state["updated_at"] = time.time()
+                self._apply_orphan_launch(new_id)
             return
 
         if _STOP_ACC in line:
@@ -338,3 +369,24 @@ class LeigodLocalWatcher:
                 launch = str(payload.get("launch_path") or "")
                 if game_id and launch:
                     self._launch_paths[game_id] = launch
+            return
+
+        if _SDK_SIGNAL in line:
+            payload = _first_dict(_json_after(line, _SDK_SIGNAL))
+            launch = _launch_from_signal(payload) if payload else ""
+            if not launch:
+                return
+            with self._lock:
+                game_id = self.state["game_id"]
+                if game_id and self.state["accelerating"]:
+                    self._sdk_launch[game_id] = launch
+                else:
+                    # sdk-signal 抢在 start-acc 前面到：先存着，等 game_id 出现再补上
+                    self._orphan_launch = launch
+            return
+
+    def _apply_orphan_launch(self, game_id: str):
+        """把「早到的启动地址」补给刚出现的 game_id（调用方已持锁）。"""
+        if game_id and self._orphan_launch:
+            self._sdk_launch.setdefault(game_id, self._orphan_launch)
+            self._orphan_launch = ""

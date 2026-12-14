@@ -158,6 +158,10 @@ class Monitor(threading.Thread):
         # 上次没走正常退出（关机/断电/强杀）→ 本次启动先补一次暂停
         self._catchup_pending = False
         self._catchup_reason = ""
+        # 「客户端只报了在加速谁、没给进程名」已经硬撑了多久（超时就按已退出处理）
+        self._blind_key = ""
+        self._blind_since = 0.0
+        self._blind_timed_out = False
 
     # ---------- 对外 ----------
     def stop(self):
@@ -257,6 +261,9 @@ class Monitor(threading.Thread):
             self._catchup_pending = False
             self._catchup_reason = ""
             self._last_pause_attempt = 0.0
+            self._blind_key = ""
+            self._blind_since = 0.0
+            self._blind_timed_out = False
             if clear_account:
                 self.leigod_status.update({
                     "configured": False,
@@ -328,13 +335,36 @@ class Monitor(threading.Thread):
 
         now = time.time()
         accel_game = (local.get("game_name") or "").strip()
-        accel_exes = [str(e).lower() for e in (local.get("game_processes") or []) if e]
+        accel_id = str(local.get("game_id") or "")
         accel_on = bool(local.get("accelerating")) and bool(accel_game)
+        accel_exes = [str(e).lower() for e in (local.get("game_processes") or []) if e]
+        accel_dir = ""
+
+        # 客户端只写了「在加速谁」，没给进程名 → 没有 exe 就没法验证游戏还在不在跑。
+        # 旧逻辑在这种情况下直接「相信在加速 = 在玩」，于是游戏退了也永远停在 playing，
+        # 时长一直烧（就是「退了不暂停」的现场）。现在先想办法把雷神的目标对上号：
+        #   ① 以前关联过（accel_ids / accel_names）→ 直接用那个游戏的 exe 验证；
+        #   ② 此刻机器上只有一个受监控的游戏在跑 → 那就是它，当场关联并落盘。
+        if accel_on and not accel_exes:
+            linked = self._linked_accel_game(accel_game, accel_id)
+            if not linked and len(running) == 1 and running[0].get("id"):
+                linked = self._link_running_game(accel_game, accel_id, running[0])
+            if linked:
+                accel_exes = [str(e).lower() for e in (linked.get("exes") or []) if e]
+                accel_dir = linked.get("install_dir") or ""
+                # 界面上的「进程」一栏跟着显示实际用来判定的进程，便于自查
+                with self._lock:
+                    self.accel_status["exes"] = list(accel_exes)
+
         # 雷神记下了这个游戏的进程名，且这些进程确实在跑 → 也算「在玩」
         # （雷神叫「绝地求生」，Steam 里叫「PUBG: BATTLEGROUNDS」，光比名字对不上）
-        accel_proc = accel_on and _process_matches(procs, accel_exes)
-        # 客户端没给出进程名，没法验证，只能相信「正在加速」=「在玩」
+        accel_proc = accel_on and _process_matches(procs, accel_exes, accel_dir)
+        # 仍然一点进程线索都没有：只能暂时相信「正在加速 = 在玩」，但必须带时限
         accel_blind = accel_on and not accel_exes
+        if accel_blind:
+            accel_blind = self._blind_still_trusted(accel_game, accel_id, now)
+        else:
+            self._blind_reset()
 
         # 加速中的游戏不在监控列表里 → 反查安装目录自动收录。
         # 刚点加速那几秒客户端还没把进程名/launch_path 写进日志，所以隔几秒重试几轮，
@@ -476,10 +506,99 @@ class Monitor(threading.Thread):
         if self._blind_reported == game:
             return
         self._blind_reported = game
+        keep = max(1, int(self.cfg.get("blind_keep_minutes") or 30))
         self.cfg.add_event(
             "accel_blind",
-            f"雷神正在加速「{game}」，但客户端没提供它的进程名，只能按「在玩」处理",
+            f"雷神正在加速「{game}」，但客户端没提供它的进程名，暂时按「在玩」处理；"
+            f"若 {keep} 分钟后仍拿不到进程线索，会按「已退出」自动暂停",
         )
+
+    # ---------- 「雷神在加速的是哪个游戏」 ----------
+    def _linked_accel_game(self, accel_name: str, accel_id: str):
+        """查以前记下的对应关系（雷神名 / game_id → 监控列表里的游戏）。"""
+        finder = getattr(self.cfg, "find_by_accel", None)
+        if not finder:
+            return None
+        try:
+            return finder(accel_name, accel_id)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _link_running_game(self, accel_name: str, accel_id: str, game: dict):
+        """把雷神的游戏和「此刻唯一在跑的受监控游戏」对上号并落盘。
+
+        客户端不给进程名时这是最可靠的线索：机器上只有一个受监控的游戏在跑，
+        那雷神加速的只能是它。对上号之后就能用它的 exe 判断游戏退没退，
+        不用再靠「正在加速」硬撑。
+        """
+        linker = getattr(self.cfg, "link_accel", None)
+        if not linker or not game or not game.get("id"):
+            return None
+        try:
+            entry = linker(game.get("id"), accel_id, accel_name)
+        except Exception:  # noqa: BLE001
+            return None
+        if not entry:
+            return None
+        exes = "、".join(entry.get("exes") or []) or "安装目录内的进程"
+        self.cfg.add_event(
+            "accel_linked",
+            f"雷神加速的「{accel_name}」已对应到「{entry.get('name')}」，"
+            f"之后按 {exes} 判断游戏是否退出",
+        )
+        return entry
+
+    def _link_known_game(self, game: dict, accel_name: str, accel_id: str):
+        """同一个游戏两边叫法不同时补一条对应关系（幂等，不重复写事件）。"""
+        if not game:
+            return
+        already = self._linked_accel_game(accel_name, accel_id)
+        if already and already.get("id") == game.get("id"):
+            return
+        linker = getattr(self.cfg, "link_accel", None)
+        if not linker:
+            return
+        try:
+            entry = linker(game.get("id"), accel_id, accel_name)
+        except Exception:  # noqa: BLE001
+            return
+        if entry and (entry.get("name") or "") != (accel_name or ""):
+            self.cfg.add_event(
+                "accel_linked",
+                f"雷神加速的「{accel_name}」已对应到「{entry.get('name')}」（同一个游戏），"
+                "之后按它的进程判断游戏是否退出",
+            )
+
+    def _blind_still_trusted(self, accel_game: str, accel_id: str, now: float) -> bool:
+        """完全没有进程线索时，「正在加速」还能不能当成「在玩」。
+
+        可以，但有时限（blind_keep_minutes，默认 30 分钟）。雷神客户端在某些游戏上
+        只写 start-acc、不给进程名/启动路径，此时本程序真的看不到游戏进程；
+        旧逻辑会一直当「在玩」，游戏退了时长也照烧。现在超过时限就按「已退出」处理，
+        走宽限期暂停——宁可多停一次，也别让时长白流。
+        """
+        key = f"{accel_game}#{accel_id}"
+        if getattr(self, "_blind_key", "") != key:
+            self._blind_key = key
+            self._blind_since = now
+            self._blind_timed_out = False
+        keep = max(1, int(self.cfg.get("blind_keep_minutes") or 30)) * 60
+        if now - getattr(self, "_blind_since", now) < keep:
+            return True
+        if not getattr(self, "_blind_timed_out", False):
+            self._blind_timed_out = True
+            self.cfg.add_event(
+                "blind_timeout",
+                f"雷神在加速「{accel_game}」，但 {keep // 60} 分钟都拿不到它的进程线索，"
+                "按「游戏已退出」处理并暂停时长"
+                "（可在游戏页添加该游戏的 exe，之后就能准确判断）",
+            )
+        return False
+
+    def _blind_reset(self):
+        self._blind_key = ""
+        self._blind_since = 0.0
+        self._blind_timed_out = False
 
     # ---------- 雷神客户端状态 ----------
     def _poll_local(self) -> dict | None:
@@ -530,25 +649,30 @@ class Monitor(threading.Thread):
             if install_dir:
                 break
 
-        # 2) 用 launch_path 里的 Steam appid 找游戏目录
+        # 2) 用 launch_path 找游戏目录：Steam 是 appid，本地 exe 路径能直接反查
         if not install_dir:
-            install_dir = leigod_local.steam_dir_from_launch(local.get("launch_path") or "")
+            launch = local.get("launch_path") or ""
+            install_dir = leigod_local.steam_dir_from_launch(launch)
+            if not install_dir and re.match(r"^[a-zA-Z]:[\\/]", launch):
+                install_dir = leigod_local.guess_install_dir(launch)
 
         # 已经收录过就别重复添加：雷神叫「绝地求生」，Steam 里叫「PUBG: BATTLEGROUNDS」，
-        # 光比名字会重复，所以再按安装目录 / 进程名做一次判断。
+        # 光比名字会重复，所以再按安装目录 / 进程名做一次判断；命中就顺手把「雷神名」
+        # 记到这个游戏名下，下次客户端不给进程名时也能按 exe 验证。
         target_dir = _norm_dir(install_dir)
         exe_set = {e.lower() for e in exes if e}
+        accel_id = str(local.get("game_id") or "")
         for game in self.cfg.get("games") or []:
-            if (game.get("name") or "").strip().lower() == name.strip().lower():
-                self._mark_auto_done(name)
-                return
+            same_name = (game.get("name") or "").strip().lower() == name.strip().lower()
             game_dir = _norm_dir(game.get("install_dir") or "")
-            if target_dir and game_dir and target_dir == game_dir:
-                self._mark_auto_done(name)
-                return
-            if exe_set & {e.lower() for e in (game.get("exes") or [])}:
-                self._mark_auto_done(name)
-                return
+            same_dir = bool(target_dir and game_dir and target_dir == game_dir)
+            same_exe = bool(exe_set & {e.lower() for e in (game.get("exes") or [])})
+            if not (same_name or same_dir or same_exe):
+                continue
+            self._mark_auto_done(name)
+            if not same_name:
+                self._link_known_game(game, name, accel_id)
+            return
 
         if not exes and not install_dir:
             # 客户端只报了「正在加速」，既没进程名也没 launch_path。
@@ -556,7 +680,7 @@ class Monitor(threading.Thread):
             # 旧版约 30 秒后弹一条「没能识别到安装目录，请手动添加」——但常见情况是
             # 这个游戏其实早就在列表里（雷神叫「绝地求生」，列表里叫「PUBG: BATTLEGROUNDS」），
             # 于是每次开加速都刷一条红色「识别失败」，纯属误报。
-            # 真正在玩这件事由 accel_blind 兜住（不会漏暂停），所以这里安静跳过。
+            # 「还在不在玩」这件事由 accel_blind 兜住：先信一小会儿，超时按已退出暂停。
             misses = self._auto_misses.get(name, 0) + 1
             self._auto_misses[name] = misses
             if misses >= 6:
@@ -573,11 +697,21 @@ class Monitor(threading.Thread):
         if entry:
             with self._lock:
                 self.accel_status["auto_added"] = name
-            if install_dir:
+            # add_game 会按安装目录合并：雷神的叫法和列表里的叫法不同时，条目已经是老条目，
+            # 这时补一条「对应关系」，别让界面出现两个同一目录的游戏。
+            if (entry.get("name") or "").strip().lower() != name.strip().lower():
+                self._link_known_game(entry, name, accel_id)
+                self.cfg.add_event(
+                    "auto_add",
+                    f"雷神正在加速「{name}」，与已监控的「{entry.get('name')}」是同一个游戏"
+                    f"（{install_dir}），已合并监控",
+                )
+            elif install_dir:
                 message = f"雷神正在加速「{name}」，已自动识别安装目录并加入监控（{install_dir}）"
+                self.cfg.add_event("auto_add", message)
             else:
                 message = f"雷神正在加速「{name}」，已按进程名自动加入监控"
-            self.cfg.add_event("auto_add", message)
+                self.cfg.add_event("auto_add", message)
 
     # ---------- 内部 ----------
     def _snapshot_processes(self) -> dict[str, str]:
