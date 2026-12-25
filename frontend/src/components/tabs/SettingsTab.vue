@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
+  BanIcon,
   ExternalLinkIcon,
   KeyRoundIcon,
   LogInIcon,
   MousePointerClickIcon,
+  PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
   SaveIcon,
@@ -13,11 +15,12 @@ import {
   ShieldCheckIcon,
   Trash2Icon,
   TriangleAlertIcon,
+  XIcon,
 } from '@lucide/vue'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
@@ -315,6 +318,60 @@ async function testPauseButton() {
 }
 
 const gameCount = computed(() => store.settings?.games?.length ?? 0)
+
+// ---- 免费加速黑名单 ----
+const blacklistEnabled = computed({
+  get: () => store.settings?.free_blacklist_enabled !== false,
+  set: (value: boolean) => {
+    void saveBlacklist({ enabled: value })
+  },
+})
+
+const blacklistItems = ref<string[]>([])
+const blacklistDefaults = computed(() => store.settings?.free_blacklist_defaults ?? [])
+const newBlacklistName = ref('')
+
+watch(
+  () => store.settings?.free_blacklist,
+  (list) => {
+    blacklistItems.value = [...(list ?? [])]
+  },
+  { immediate: true },
+)
+
+async function saveBlacklist(patch: { names?: string[]; enabled?: boolean }) {
+  try {
+    const r = await apiCall<{ ok: boolean; free_blacklist: string[]; free_blacklist_enabled: boolean }>(
+      'set_free_blacklist',
+      patch.names ?? null,
+      patch.enabled ?? null,
+    )
+    blacklistItems.value = [...(r.free_blacklist ?? [])]
+    await refreshConfig()
+  } catch (e) {
+    notice.error('保存黑名单失败', String(e))
+    refreshConfig()
+  }
+}
+
+async function addBlacklistItem() {
+  const name = newBlacklistName.value.trim()
+  if (!name) return
+  if (blacklistItems.value.some((item) => item.toLowerCase() === name.toLowerCase())) {
+    newBlacklistName.value = ''
+    return
+  }
+  newBlacklistName.value = ''
+  await saveBlacklist({ names: [...blacklistItems.value, name] })
+}
+
+async function removeBlacklistItem(name: string) {
+  await saveBlacklist({ names: blacklistItems.value.filter((item) => item !== name) })
+}
+
+async function restoreBlacklist() {
+  await saveBlacklist({ names: [...blacklistDefaults.value] })
+}
 
 async function runReset(scope: 'settings' | 'games' | 'all') {
   try {
@@ -685,6 +742,60 @@ async function resetAll() {
           <Button variant="destructive" class="shrink-0 self-start sm:self-auto" @click="resetAll">
             <TriangleAlertIcon data-icon="inline-start" />
             完全重置
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+
+    <!-- 免费加速黑名单 -->
+    <Card class="card-sheen lg:col-span-2">
+      <CardHeader>
+        <CardTitle class="flex items-center gap-2.5">
+          <span class="bg-destructive/15 text-destructive flex size-7 items-center justify-center rounded-lg">
+            <BanIcon class="size-4" />
+          </span>
+          免费加速黑名单
+        </CardTitle>
+        <CardAction>
+          <Switch v-model="blacklistEnabled" />
+        </CardAction>
+      </CardHeader>
+      <CardContent class="flex flex-col gap-4">
+        <div class="flex flex-wrap gap-2">
+          <Badge v-for="item in blacklistItems" :key="item" variant="secondary" class="gap-1 pr-1">
+            {{ item }}
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              class="text-muted-foreground -mr-0.5 rounded-full"
+              :aria-label="`移除 ${item}`"
+              @click="removeBlacklistItem(item)"
+            >
+              <XIcon class="size-3" />
+            </Button>
+          </Badge>
+          <span v-if="!blacklistItems.length" class="text-muted-foreground text-sm">列表为空</span>
+        </div>
+
+        <div class="flex flex-wrap gap-2">
+          <Input
+            v-model="newBlacklistName"
+            class="min-w-48 flex-1"
+            placeholder="输入平台或游戏名称，如 Steam社区"
+            @keyup.enter="addBlacklistItem"
+          />
+          <Button variant="outline" class="shrink-0" @click="addBlacklistItem">
+            <PlusIcon data-icon="inline-start" />
+            添加
+          </Button>
+          <Button
+            variant="ghost"
+            class="shrink-0"
+            :disabled="!blacklistDefaults.length"
+            @click="restoreBlacklist"
+          >
+            <RotateCcwIcon data-icon="inline-start" />
+            恢复默认
           </Button>
         </div>
       </CardContent>

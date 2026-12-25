@@ -46,6 +46,24 @@ DEFAULTS = {
     # 超过这个时长仍拿不到任何进程线索，就按「游戏已退出」处理，走宽限期暂停——
     # 否则遇到客户端不给进程名的游戏，游戏退了时长也会一直烧下去。
     "blind_keep_minutes": 30,
+    # 免费加速黑名单：雷神有一批「不消耗时长也能一直加速」的平台/功能（官方标明
+    # Steam、Epic 永久免费），客户端日志里也会带 isFreeTime=true。加速这些内容时
+    # 本程序不该当成「在玩游戏」——否则会自动恢复时长，反而把时长跑起来。
+    # 默认开启；列表里的名称按「包含 / 被包含」宽松匹配，忽略大小写与分隔符。
+    "free_blacklist_enabled": True,
+    "free_blacklist": [
+        "Steam商店|社区",
+        "Steam社区",
+        "Steam商店",
+        "Steam平台",
+        "Steam官网",
+        "Steam(免费加速)",
+        "Steam跨区入库",
+        "Steam远程同乐",
+        "EPIC平台",
+        "Epic游戏商城",
+        "Epic Games",
+    ],
 }
 
 
@@ -287,6 +305,9 @@ class Config:
             if scope in ("settings", "all"):
                 for key in ("interval", "grace_seconds", "auto_recover"):
                     self.data[key] = DEFAULTS[key]
+                # 黑名单也属于参数：恢复默认时回到内置列表并重新启用
+                self.data["free_blacklist_enabled"] = DEFAULTS["free_blacklist_enabled"]
+                self.data["free_blacklist"] = list(DEFAULTS["free_blacklist"])
             if scope in ("games", "all"):
                 removed = len(self.data.get("games") or [])
                 self.data["games"] = []
