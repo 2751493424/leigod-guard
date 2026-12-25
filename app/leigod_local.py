@@ -195,7 +195,7 @@ class LeigodLocalWatcher:
             "game_name": "",
             "line_name": "",
             # 客户端自己标的「本次加速不消耗时长」（isFreeTime），
-            # 如 Steam商店|社区、EPIC平台等免费加速项
+            # 如 Steam商店|社区
             "free_time": False,
             "updated_at": 0.0,
         }

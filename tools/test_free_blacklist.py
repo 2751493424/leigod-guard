@@ -1,4 +1,4 @@
-"""免费加速黑名单测试：加速 Steam社区 / Epic 平台等「不消耗时长」的项目时，
+"""免费加速黑名单测试：加速「Steam商店|社区」这类不消耗时长的项目时，
 不能当成在玩游戏（否则会自动恢复时长），也不能自动收录进游戏列表。"""
 
 import sys
@@ -178,11 +178,14 @@ def t4_real_game_not_blocked():
 def t5_name_matching():
     print("[5] 黑名单名称匹配：忽略大小写、空格与分隔符")
     entries = DEFAULTS["free_blacklist"]
+    check("默认名单只有 Steam商店|社区", entries == ["Steam商店|社区"], entries)
     check("Steam商店|社区 命中", _match_free_name("Steam商店|社区", entries))
     check("steam 商店 / 社区 命中", _match_free_name("steam 商店 / 社区", entries))
-    check("Steam社区 命中", _match_free_name("Steam社区", entries))
-    check("EPIC平台 命中", _match_free_name("EPIC平台", entries))
-    check("epic games 命中", _match_free_name("Epic Games", entries))
+    check("Steam社区 不命中", not _match_free_name("Steam社区", entries))
+    check("Steam远程同乐 不命中", not _match_free_name("Steam远程同乐", entries))
+    check("EPIC平台 不命中", not _match_free_name("EPIC平台", entries))
+    check("Epic游戏商城 不命中", not _match_free_name("Epic游戏商城", entries))
+    check("Epic Games 不命中", not _match_free_name("Epic Games", entries))
     check("绝地求生 不命中", not _match_free_name("绝地求生", entries))
     check("CS2 不命中", not _match_free_name("CS2", entries))
     check("空名不命中", not _match_free_name("", entries))
@@ -240,10 +243,85 @@ def t8_local_log_free_time_parsed():
     check("isFreeTime=false 不置位", w.snapshot().get("free_time") is False)
 
 
+def t9_legacy_default_migrated():
+    print("[9] 旧版默认名单自动清理（保留用户自定义项）")
+    import config as cfgmod
+    import json
+    import os
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    old_dir, old_path = cfgmod.DATA_DIR, cfgmod.CONFIG_PATH
+    cfgmod.DATA_DIR = tmp
+    cfgmod.CONFIG_PATH = os.path.join(tmp, "config.json")
+    try:
+        raw = {
+            "free_blacklist_enabled": True,
+            "free_blacklist": [
+                "Steam商店|社区", "Steam社区", "Steam平台", "Steam远程同乐",
+                "EPIC平台", "Epic游戏商城", "Epic Games", "我的自定义项",
+            ],
+        }
+        with open(cfgmod.CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False)
+        c = cfgmod.Config()
+        bl = c.get("free_blacklist")
+        check("只保留 Steam商店|社区 与自定义项", bl == ["Steam商店|社区", "我的自定义项"], bl)
+        with open(cfgmod.CONFIG_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        check("名单版本写入配置", saved.get("free_blacklist_ver") == 2, saved.get("free_blacklist_ver"))
+    finally:
+        cfgmod.DATA_DIR, cfgmod.CONFIG_PATH = old_dir, old_path
+
+
+def t10_game_free_accel_flag():
+    print("[10] 按游戏选择免费加速（free_accel）")
+    games = [
+        {"id": "g1", "name": "PUBG: BATTLEGROUNDS", "exes": ["tslgame.exe"], "enabled": True, "free_accel": True},
+        {"id": "g2", "name": "CS2", "exes": ["cs2.exe"], "enabled": True},
+    ]
+    m = make(state="idle", paused=True, procs={}, local=accel("雷神叫法", exes=["TslGame.exe"], game_id="106"), games=games)
+    check("进程名命中免费游戏", m._is_free_accel(m._poll_local(), "雷神叫法"))
+    m2 = make(state="idle", paused=True, procs={}, local=accel("PUBG: BATTLEGROUNDS", game_id="106"), games=games)
+    check("游戏名命中免费游戏", m2._is_free_accel(m2._poll_local(), "PUBG: BATTLEGROUNDS"))
+    m3 = make(state="idle", paused=True, procs={}, local=accel("CS2", exes=["cs2.exe"], game_id="730"), games=games)
+    check("未标记游戏不命中", not m3._is_free_accel(m3._poll_local(), "CS2"))
+    m4 = make(state="idle", paused=True, procs={}, local=accel("PUBG: BATTLEGROUNDS", game_id="106"), games=games, enabled=False)
+    check("关闭总开关后不命中", not m4._is_free_accel(m4._poll_local(), "PUBG: BATTLEGROUNDS"))
+
+    m5 = make(games=games)
+    m5._match_games = Monitor._match_games.__get__(m5, Monitor)
+    running = m5._match_games({"tslgame.exe": "c:////pubg////tslgame.exe", "cs2.exe": "c:////cs2////cs2.exe"})
+    names = [g["name"] for g in running]
+    check("free_accel 游戏不算在玩", "PUBG: BATTLEGROUNDS" not in names, names)
+    check("CS2 仍被识别", "CS2" in names, names)
+
+    import config as cfgmod
+    import json
+    import os
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    old_dir, old_path = cfgmod.DATA_DIR, cfgmod.CONFIG_PATH
+    cfgmod.DATA_DIR = tmp
+    cfgmod.CONFIG_PATH = os.path.join(tmp, "config.json")
+    try:
+        c = cfgmod.Config()
+        entry = c.add_game({"name": "PUBG: BATTLEGROUNDS", "install_dir": "C:////PUBG", "exes": ["tslgame.exe"]})
+        check("新游戏默认不免费", not entry.get("free_accel"))
+        c.set_game_free_accel(entry["id"], True)
+        with open(cfgmod.CONFIG_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        check("free_accel 已落盘", saved["games"][0].get("free_accel") is True, saved["games"])
+        c.set_game_free_accel(entry["id"], False)
+        check("可取消免费标记", c.data["games"][0].get("free_accel") is False)
+    finally:
+        cfgmod.DATA_DIR, cfgmod.CONFIG_PATH = old_dir, old_path
+
+
 def main():
     for fn in (t1_steam_community_ignored, t2_is_free_time_flag, t3_blacklist_disabled_falls_back,
                t4_real_game_not_blocked, t5_name_matching, t6_no_auto_add_for_blacklisted,
-               t7_match_games_skips_blacklisted_entry, t8_local_log_free_time_parsed):
+               t7_match_games_skips_blacklisted_entry, t8_local_log_free_time_parsed,
+               t9_legacy_default_migrated, t10_game_free_accel_flag):
         fn()
     print()
     print(f"{'ALL PASS' if FAIL == 0 else f'{FAIL} FAILED'}  ({OK} ok / {FAIL} fail)")

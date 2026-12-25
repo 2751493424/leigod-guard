@@ -369,7 +369,7 @@ class Monitor(threading.Thread):
         accel_game = (local.get("game_name") or "").strip()
         accel_id = str(local.get("game_id") or "")
         accel_on = bool(local.get("accelerating")) and bool(accel_game)
-        # 免费加速（不消耗时长）：客户端标了 isFreeTime，或命中免费加速黑名单。
+        # 免费加速（不消耗时长）：客户端标了 isFreeTime，或命中免时长加速名单。
         # 这种加速不是「在玩游戏」——不能当成在玩去自动恢复时长，也不能自动收录成游戏。
         free_accel = accel_on and self._is_free_accel(local, accel_game)
         with self._lock:
@@ -539,7 +539,7 @@ class Monitor(threading.Thread):
 
             # 剩下的情况：当前没在玩，但雷神还在加速（通常是游戏早退了、客户端没停）。
             # 关键：**加速状态本身不算在玩**，否则永远进不了暂停流程——这正是旧版的 bug。
-            # 免费加速（Steam社区等）不消耗时长，不需要也不应该去暂停。
+            # 免费加速（Steam商店|社区）不消耗时长，不需要也不应该去暂停。
             if accel_on and not free_accel and not accel_blind and self.leigod_status.get("paused") is not True:
                 if self._paused_accel_game == f"{accel_game}#{local.get('game_id') or ''}":
                     return  # 这次加速会话已经暂停过，别反复触发
@@ -562,20 +562,50 @@ class Monitor(threading.Thread):
             f"若 {keep} 分钟后仍拿不到进程线索，会按「已退出」自动暂停",
         )
 
-    # ---------- 免费加速黑名单 ----------
+    # ---------- 免时长加速名单 ----------
     def _is_free_accel(self, local: dict, accel_game: str) -> bool:
         """这次加速是不是「不消耗时长」的免费加速。
 
-        两个来源任一成立即可：
+        三个来源任一成立即可：
         ① 客户端日志里自己标的 isFreeTime=true（最准，雷神新加的免费项也能覆盖）；
-        ② 加速名称命中免费加速黑名单（默认内置 Steam 商店/社区、Epic 平台等）。
-        黑名单总开关关掉后，两者都不再生效。
+        ② 加速名称命中免时长加速名单（默认内置 Steam商店|社区）；
+        ③ 加速目标对应到「我的游戏」里标记了免费加速的游戏（按游戏选择，最准确）。
+        黑名单总开关关掉后，三者都不再生效。
         """
         if not self.cfg.get("free_blacklist_enabled"):
             return False
         if local.get("free_time"):
             return True
-        return self._matches_free_blacklist(accel_game)
+        if self._matches_free_blacklist(accel_game):
+            return True
+        return self._free_accel_game_hit(local, accel_game)
+
+    def _free_accel_game_hit(self, local: dict, accel_game: str) -> bool:
+        """加速目标是不是「我的游戏」里标了免费加速的那个游戏。
+
+        优先用进程名对上号（最准），其次用已记录的雷神名/game_id 对应关系，
+        最后按游戏名或雷神叫法做规范化精确匹配。
+        """
+        free_games = [g for g in (self.cfg.get("games") or []) if g.get("free_accel")]
+        if not free_games:
+            return False
+        accel_id = str(local.get("game_id") or "")
+        linked = self._linked_accel_game(accel_game, accel_id)
+        if linked and linked.get("free_accel"):
+            return True
+        proc_set = {str(e).lower() for e in (local.get("game_processes") or []) if e}
+        if proc_set:
+            for game in free_games:
+                if proc_set & {str(e).lower() for e in (game.get("exes") or []) if e}:
+                    return True
+        key = _norm_free_name(accel_game)
+        if not key:
+            return False
+        for game in free_games:
+            names = [game.get("name") or ""] + [str(x) for x in (game.get("accel_names") or [])]
+            if any(_norm_free_name(n) == key for n in names if n):
+                return True
+        return False
 
     def _matches_free_blacklist(self, name: str) -> bool:
         if not self.cfg.get("free_blacklist_enabled"):
@@ -590,7 +620,7 @@ class Monitor(threading.Thread):
         self._free_key = key
         self.cfg.add_event(
             "free_ignored",
-            f"雷神正在免费加速「{game}」（不消耗时长），已忽略，不会自动开启时长",
+            f"雷神正在免时长加速「{game}」（不消耗时长），已忽略，不会自动开启时长",
         )
 
     # ---------- 「雷神在加速的是哪个游戏」 ----------
@@ -716,7 +746,7 @@ class Monitor(threading.Thread):
         if name in self._auto_handled:
             return
         if self._is_free_accel(local, name):
-            # 免费加速项（Steam社区、Epic 平台等）不是游戏，别收录进监控列表
+            # 免费加速项（Steam商店|社区）不是游戏，别收录进监控列表
             self._mark_auto_done(name)
             return
         exes = list(local.get("game_processes") or [])
@@ -818,8 +848,8 @@ class Monitor(threading.Thread):
         for game in self.cfg.get("games") or []:
             if not game.get("enabled", True):
                 continue
-            # 黑名单里的「游戏」（误收录的 Steam社区 / Epic 平台等）一律不算在玩
-            if self._matches_free_blacklist(game.get("name") or ""):
+            # 黑名单里的「游戏」（误收录的 Steam商店|社区）或标了免费加速的游戏，一律不算在玩
+            if game.get("free_accel") or self._matches_free_blacklist(game.get("name") or ""):
                 continue
             exes = {str(e).lower() for e in (game.get("exes") or []) if e}
             install_dir = _norm_dir(game.get("install_dir") or "")
@@ -953,7 +983,7 @@ class Monitor(threading.Thread):
             self._ui_sync_done = False  # 恢复加速后，下一次暂停重新允许同步
             self._ui_sync_fail = 0
             return
-        # 免费加速（Steam社区等）没有「暂停时长」这回事，别去点客户端界面
+        # 免费加速（Steam商店|社区）没有「暂停时长」这回事，别去点客户端界面
         if self.accel_status.get("free_blacklisted") or self.accel_status.get("free_time"):
             return
         if self._ui_sync_done or self._sync_running or self._sync_scheduled:
